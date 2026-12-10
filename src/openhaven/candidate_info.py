@@ -1,0 +1,43 @@
+from __future__ import annotations
+
+from typing import Any
+
+
+FIELD_LIMITS = {
+    "name": 100, "phone": 32, "email": 254, "id_number": 32,
+    "gender": 16, "birth_month": 7, "ethnicity": 40,
+    "native_place": 100, "political_status": 40,
+    "highest_education": 40,
+    "undergraduate_school": 150, "masters_school": 150, "doctorate_school": 150,
+    "undergraduate_major": 150, "undergraduate_major_code": 32,
+    "masters_major": 150, "masters_major_code": 32,
+    "doctorate_major": 150, "doctorate_major_code": 32,
+    "highest_education_period": 40,
+}
+
+
+def normalize_candidate_info(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError("用户基本信息格式错误")
+    if set(value) - FIELD_LIMITS.keys():
+        raise ValueError("用户基本信息包含不支持的字段")
+    result = {}
+    for field, limit in FIELD_LIMITS.items():
+        item = value.get(field, "")
+        if not isinstance(item, str) or len(item.strip()) > limit or any(char in item for char in "\r\n\x00"):
+            raise ValueError(f"{field} 格式错误")
+        result[field] = item.strip()
+    return result
+
+
+def normalize_contact_overrides(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        raise ValueError("联系信息格式错误")
+    result = {}
+    for key, item in value.items():
+        if not isinstance(key, str) or not key or len(key) > 100:
+            raise ValueError("联系信息字段格式错误")
+        if not isinstance(item, str) or len(item.strip()) > 2048 or any(char in item for char in "\r\n\x00"):
+            raise ValueError(f"{key} 格式错误")
+        result[key] = item.strip()
+    return result

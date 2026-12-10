@@ -1,0 +1,12 @@
+{
+  "hosts": ["jobs.example.com"],
+  "file_selector": "input[type=file]",
+  "fields": {
+    "input[name=name]": "name",
+    "input[name=email]": "email",
+    "input[name=phone]": "phone",
+    "input[name=position]": "role"
+  },
+  "submit_selector": "button[type=submit]",
+  "success_selector": ".application-success"
+}

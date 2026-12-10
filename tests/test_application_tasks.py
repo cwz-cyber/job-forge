@@ -1,0 +1,256 @@
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from openhaven.application_tasks import ApplicationTaskManager, run_application  # noqa: E402
+from openhaven.lark_jobs import Job  # noqa: E402
+from openhaven.storage import ApplicationRecord, JsonStateStore  # noqa: E402
+
+
+class ApplicationTaskTests(unittest.TestCase):
+    def test_accepts_role_from_dunhao_separated_list(self) -> None:
+        finished = threading.Event()
+
+        def runner(*args):
+            finished.set()
+            return {"status": "unverified"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ApplicationTaskManager(
+                JsonStateStore(Path(directory) / "state.json"),
+                Path(directory) / "browser", runner=runner,
+            )
+            job = Job("rec123", "示例公司", "通导、气象机务岗、气象预报观测岗",
+                      "https://jobs.example/apply", None, "", "", (), ())
+            result = manager.start(job, "气象机务岗", {}, None)
+            self.assertEqual(result["role"], "气象机务岗")
+            self.assertTrue(finished.wait(2))
+
+    def test_waits_for_user_and_resumes_same_worker(self) -> None:
+        completed = threading.Event()
+
+        def runner(task, contact, site, state, browser_profile):
+            task.pause("请完成验证码登录")
+            completed.set()
+            return {"status": "submitted"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            manager = ApplicationTaskManager(
+                state,
+                Path(directory) / "browser", runner=runner,
+            )
+            job = Job("rec123", "云南省第一人民医院", "博士专业技术岗位",
+                      "https://ynrszp.mvwchina.com/login", None, "", "", (), ())
+            task_id = manager.start(job, "博士专业技术岗位", {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(task_id)["status"] == "waiting_user":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(task_id)["status"], "waiting_user")
+            self.assertIn("验证码", manager.get(task_id)["message"])
+            self.assertEqual(state.load_task(task_id)["status"], "waiting_user")
+            manager.resume(task_id)
+            self.assertTrue(completed.wait(2))
+            for _ in range(100):
+                if manager.get(task_id)["status"] == "submitted":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(task_id)["status"], "submitted")
+            self.assertEqual(state.load_task(task_id)["status"], "submitted")
+
+    def test_cancel_releases_waiting_worker(self) -> None:
+        closed = threading.Event()
+
+        def runner(task, contact, site, state, browser_profile):
+            try:
+                task.pause("请完成登录")
+            finally:
+                closed.set()
+            return {"status": "submitted"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ApplicationTaskManager(
+                JsonStateStore(Path(directory) / "state.json"),
+                Path(directory) / "browser", runner=runner,
+            )
+            job = Job("rec123", "云南省第一人民医院", "博士专业技术岗位",
+                      "https://ynrszp.mvwchina.com/login", None, "", "", (), ())
+            task_id = manager.start(job, "博士专业技术岗位", {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(task_id)["status"] == "waiting_user":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.cancel(task_id)["status"], "cancelled")
+            self.assertTrue(closed.wait(2))
+            self.assertEqual(manager.get(task_id)["status"], "cancelled")
+
+    def test_other_job_can_start_while_first_waits(self) -> None:
+        profiles = {}
+
+        def runner(task, contact, site, state, browser_profile):
+            profiles[task.job.record_id] = browser_profile
+            task.pause("请上传附件")
+            return {"status": "unverified"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            manager = ApplicationTaskManager(state, Path(directory) / "browser", runner=runner)
+            jobs = [Job(f"rec{index}", f"公司{index}", "工程师", "https://jobs.example/apply",
+                        None, "", "", (), ()) for index in (1, 2)]
+            first = manager.start(jobs[0], "工程师", {}, None)
+            for _ in range(100):
+                if manager.get(first["task_id"])["status"] == "waiting_user":
+                    break
+                time.sleep(0.01)
+            second = manager.start(jobs[1], "工程师", {}, None)
+            for _ in range(100):
+                if manager.get(second["task_id"])["status"] == "waiting_user":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(first["task_id"])["status"], "waiting_user")
+            self.assertEqual(manager.get(second["task_id"])["status"], "waiting_user")
+            self.assertNotEqual(profiles["rec1"], profiles["rec2"])
+            self.assertIsNotNone(state.load_task(first["task_id"]))
+            self.assertIsNotNone(state.load_task(second["task_id"]))
+            self.assertEqual(manager.start(jobs[0], "工程师", {}, None)["task_id"], first["task_id"])
+            manager.cancel(first["task_id"])
+            manager.cancel(second["task_id"])
+
+    def test_restart_waits_for_confirmation_before_resuming(self) -> None:
+        completed = threading.Event()
+        received = {}
+
+        def runner(task, contact, site, state, browser_profile):
+            received.update(contact)
+            completed.set()
+            return {"status": "unverified"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                      None, "", "", (), ())
+            state.save_task({
+                "task_id": "a" * 32, "record_id": "rec123", "company": "示例公司",
+                "role": "工程师", "status": "waiting_user",
+                "current_step": "user_action", "message": "请完成登录",
+            })
+            state.save_candidate_info({"name": "张三"})
+            manager = ApplicationTaskManager(
+                state, Path(directory) / "browser", runner=runner,
+                job_loader=lambda record_id: job,
+            )
+            result = manager.get("a" * 32)
+            self.assertEqual(result["status"], "waiting_user")
+            self.assertEqual(result["current_step"], "recovery_check")
+            self.assertFalse(completed.is_set())
+            self.assertEqual(manager.start(job, "工程师", {}, None)["task_id"], "a" * 32)
+            manager.resume("a" * 32)
+            self.assertTrue(completed.wait(2))
+            for _ in range(100):
+                if manager.get("a" * 32)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(received["name"], "张三")
+            self.assertEqual(state.load_task("a" * 32)["status"], "unverified")
+
+    def test_restart_keeps_encrypted_one_time_contact(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                      None, "", "", (), ())
+            token = state.encrypt_task_contact({"name": "李四", "intended_direction": "人工智能类"})
+            state.save_task({
+                "task_id": "b" * 32, "record_id": job.record_id, "company": job.company,
+                "role": "工程师", "status": "running", "current_step": "open_site",
+                "message": "正在投递", "job": job.to_dict(), "contact_token": token,
+            })
+            received = {}
+
+            def runner(task, contact, site, state, browser_profile):
+                received.update(contact)
+                return {"status": "unverified"}
+
+            manager = ApplicationTaskManager(state, Path(directory) / "browser", runner=runner)
+            result = manager.get("b" * 32)
+            self.assertNotIn("contact_token", result)
+            self.assertNotIn("李四", state.path.read_text(encoding="utf-8"))
+            active = manager.list_active()
+            self.assertEqual([item["task_id"] for item in active], ["b" * 32])
+            self.assertNotIn("contact_token", active[0])
+            manager.resume("b" * 32)
+            for _ in range(100):
+                if manager.get("b" * 32)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(received["intended_direction"], "人工智能类")
+
+    def test_restart_does_not_repeat_recorded_application(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                      None, "", "", (), ())
+            state.save_task({
+                "task_id": "c" * 32, "record_id": job.record_id, "company": job.company,
+                "role": "工程师", "status": "running", "current_step": "open_site",
+                "message": "正在投递", "job": job.to_dict(),
+            })
+            state.upsert_application(ApplicationRecord(
+                application_id="rec123:工程师", company=job.company, role="工程师",
+                jd_link=None, applied_at="2026-12-10", match_score=None,
+                role_type="", status="已投递",
+            ))
+            manager = ApplicationTaskManager(state, Path(directory) / "browser",
+                                             runner=lambda *args: self.fail("should not restart"))
+            self.assertEqual(manager.get("c" * 32)["status"], "already_submitted")
+
+    def test_can_cancel_saved_task_when_job_is_unavailable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            state.save_task({
+                "task_id": "e" * 32, "record_id": "rec_missing", "company": "示例公司",
+                "role": "工程师", "status": "waiting_user",
+                "current_step": "user_action", "message": "请上传附件",
+            })
+            manager = ApplicationTaskManager(state, Path(directory) / "browser")
+            self.assertEqual(manager.cancel("e" * 32)["status"], "cancelled")
+            self.assertEqual(state.load_task("e" * 32)["status"], "cancelled")
+
+    def test_unconfigured_site_uses_generic_runner(self) -> None:
+        job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                  None, "", "", (), ())
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ApplicationTaskManager(JsonStateStore(Path(directory) / "state.json"),
+                                             Path(directory) / "browser")
+            with patch("openhaven.application_tasks.run_generic", return_value={"status": "unverified"}) as generic:
+                result = run_application(
+                    type("Task", (), {"job": job, "role": "工程师"})(),
+                    {}, None,
+                    manager.state, manager.browser_profile,
+                )
+            self.assertEqual(result["status"], "unverified")
+            generic.assert_called_once()
+
+    def test_hospital_receives_saved_contact(self) -> None:
+        job = Job("rec123", "云南省第一人民医院", "博士专业技术岗位",
+                  "https://ynrszp.mvwchina.com/login", None, "", "", (), ())
+        contact = {"name": "张三", "email": "a@example.com", "phone": "13800000000"}
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            with patch("openhaven.application_tasks.run_hospital", return_value={"status": "unverified"}) as hospital:
+                run_application(
+                    type("Task", (), {"job": job, "role": "博士专业技术岗位"})(),
+                    contact, None, state, Path(directory) / "browser",
+                )
+            self.assertEqual(hospital.call_args.args[-1], contact)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -5,3 +5,8 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+frontend/node_modules/
+.openhaven/
+.env
+.env.*
+!.env.example

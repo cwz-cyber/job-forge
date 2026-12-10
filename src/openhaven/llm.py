@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import urllib.error
 import urllib.request
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -13,8 +16,22 @@ class ModelError(RuntimeError):
     pass
 
 
+def model_observation(**fields: Any):
+    if os.getenv("LANGFUSE_PUBLIC_KEY") and os.getenv("LANGFUSE_SECRET_KEY"):
+        try:
+            from langfuse import get_client
+
+            return get_client().start_as_current_observation(**fields)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Langfuse 跟踪初始化失败：%s", exc)
+    return nullcontext(None)
+
+
 class LLMClient(Protocol):
-    def complete_json(self, prompt: PromptPackage) -> dict[str, Any]: ...
+    def complete_json(
+        self, prompt: PromptPackage, trace_metadata: dict[str, str] | None = None,
+        image_urls: list[str] | None = None, trace_name: str = "extract-application-steps",
+    ) -> dict[str, Any]: ...
 
 
 @dataclass(slots=True)
@@ -25,24 +42,43 @@ class OpenAICompatibleClient:
     api_key: str
     model: str
     timeout_seconds: float = 60.0
+    json_mode: bool = True
+    temperature: float | None = 0.2
 
-    def complete_json(self, prompt: PromptPackage) -> dict[str, Any]:
+    def complete_json(
+        self, prompt: PromptPackage, trace_metadata: dict[str, str] | None = None,
+        image_urls: list[str] | None = None, trace_name: str = "extract-application-steps",
+    ) -> dict[str, Any]:
+        user_content = prompt.user + "\n\n输出 JSON Schema：\n" + json.dumps(prompt.schema_hint, ensure_ascii=False)
+        if image_urls:
+            user_content = [{"type": "text", "text": user_content}]
+            for index, url in enumerate(image_urls, 1):
+                user_content.extend((
+                    {"type": "text", "text": f"图片 {index}"},
+                    {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
+                ))
         payload = {
             "model": self.model,
-            "temperature": 0.2,
-            "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": prompt.system},
-                {
-                    "role": "user",
-                    "content": (
-                        prompt.user
-                        + "\n\n输出 JSON Schema：\n"
-                        + json.dumps(prompt.schema_hint, ensure_ascii=False)
-                    ),
-                },
+                {"role": "user", "content": user_content},
             ],
         }
+        if self.temperature is not None:
+            payload["temperature"] = self.temperature
+        if self.json_mode:
+            payload["response_format"] = {"type": "json_object"}
+        observation = (
+            model_observation(
+                as_type="generation", name=trace_name, model=self.model,
+                input=payload["messages"],
+                model_parameters={key: value for key, value in payload.items() if key in {"temperature"}},
+                metadata={**trace_metadata, "request_options": {
+                    key: value for key, value in payload.items()
+                    if key not in {"messages", "model", "temperature"}
+                }},
+            ) if trace_metadata else nullcontext(None)
+        )
         request = urllib.request.Request(
             self.endpoint,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -52,19 +88,32 @@ class OpenAICompatibleClient:
             },
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
-                raw = json.loads(response.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise ModelError(f"模型请求失败：{exc}") from exc
+        with observation as generation:
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+                    raw = json.loads(response.read().decode("utf-8"))
+            except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+                raise ModelError(f"模型请求失败：{exc}") from exc
 
-        try:
-            content = raw["choices"][0]["message"]["content"]
-            if isinstance(content, dict):
-                return content
-            return _parse_json_text(str(content))
-        except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
-            raise ModelError("模型返回格式不符合 Chat Completions JSON 约定") from exc
+            try:
+                message = raw["choices"][0]["message"]
+                content = message["content"]
+                if generation is not None:
+                    update = {"output": message, "model": raw.get("model") or self.model}
+                    usage = raw.get("usage")
+                    if isinstance(usage, dict):
+                        usage_details = {key: usage[key] for key in (
+                            "prompt_tokens", "completion_tokens", "total_tokens",
+                            "prompt_tokens_details", "completion_tokens_details",
+                        ) if key in usage}
+                        if usage_details:
+                            update["usage_details"] = usage_details
+                    generation.update(**update)
+                if isinstance(content, dict):
+                    return content
+                return _parse_json_text(str(content))
+            except (KeyError, IndexError, TypeError, json.JSONDecodeError) as exc:
+                raise ModelError("模型返回格式不符合 Chat Completions JSON 约定") from exc
 
 
 class ScriptedLLM:
@@ -73,9 +122,14 @@ class ScriptedLLM:
     def __init__(self, responses: list[dict[str, Any]]):
         self.responses = list(responses)
         self.prompts: list[PromptPackage] = []
+        self.image_inputs: list[list[str]] = []
 
-    def complete_json(self, prompt: PromptPackage) -> dict[str, Any]:
+    def complete_json(
+        self, prompt: PromptPackage, trace_metadata: dict[str, str] | None = None,
+        image_urls: list[str] | None = None, trace_name: str = "extract-application-steps",
+    ) -> dict[str, Any]:
         self.prompts.append(prompt)
+        self.image_inputs.append(image_urls or [])
         if not self.responses:
             raise ModelError("ScriptedLLM 没有剩余响应")
         return self.responses.pop(0)

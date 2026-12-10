@@ -3,11 +3,17 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
+import uuid
 from collections import Counter
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
+
+from .candidate_info import normalize_candidate_info
+from .local_user import local_user_id
+from .profile_crypto import ProfileCipher
 
 
 VALID_APPLICATION_STATUSES = {
@@ -18,6 +24,11 @@ VALID_APPLICATION_STATUSES = {
     "挂掉",
     "offer",
 }
+TASK_STATUSES = {
+    "queued", "running", "waiting_user", "submitted",
+    "already_submitted", "unverified", "failed", "cancelled",
+}
+ACTIVE_TASK_STATUSES = {"queued", "running", "waiting_user"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +71,45 @@ class JsonStateStore:
 
     def __init__(self, path: str | Path):
         self.path = Path(path)
+        self._lock = threading.RLock()
+        self._profile_key_path = self.path.parent / "profile.key"
+        self._cipher: ProfileCipher | None = None
+        self._user_id: str | None = None
+
+    @property
+    def user_id(self) -> str:
+        if self._user_id is None:
+            self._user_id = local_user_id(self.path.parent)
+        return self._user_id
+
+    def _profile_cipher(self, create_if_missing: bool = True) -> ProfileCipher:
+        if self._cipher is None:
+            self._cipher = ProfileCipher(self._profile_key_path, create_if_missing)
+        return self._cipher
+
+    def get_candidate_info(self) -> dict[str, str]:
+        data = self._read()
+        if token := data.get("candidate_info_by_user", {}).get(self.user_id):
+            return self._profile_cipher(False).decrypt(token)
+        if token := data.get("candidate_info_encrypted"):
+            info = self._profile_cipher(False).decrypt(token)
+            self.save_candidate_info(info)
+            return info
+        if "candidate_info" in data:
+            info = normalize_candidate_info(data["candidate_info"])
+            self.save_candidate_info(info)
+            return info
+        return normalize_candidate_info({})
+
+    def save_candidate_info(self, value: dict[str, Any]) -> dict[str, str]:
+        info = normalize_candidate_info(value)
+        with self._lock:
+            data = self._read()
+            data.setdefault("candidate_info_by_user", {})[self.user_id] = self._profile_cipher().encrypt(info)
+            data.pop("candidate_info", None)
+            data.pop("candidate_info_encrypted", None)
+            self._write(data)
+        return info
 
     def get_confirmed_context(self, application_id: str | None) -> dict[str, Any]:
         if not application_id:
@@ -69,18 +119,52 @@ class JsonStateStore:
 
     def confirm_context(self, application_id: str, context: dict[str, Any]) -> None:
         """Persist context only after an explicit human approval action."""
-        data = self._read()
-        data.setdefault("confirmed_context", {})[application_id] = context
-        self._write(data)
+        with self._lock:
+            data = self._read()
+            data.setdefault("confirmed_context", {})[application_id] = context
+            self._write(data)
 
     def upsert_application(self, record: ApplicationRecord) -> None:
-        data = self._read()
-        data.setdefault("applications", {})[record.application_id] = asdict(record)
-        self._write(data)
+        with self._lock:
+            data = self._read()
+            data.setdefault("applications", {})[record.application_id] = asdict(record)
+            self._write(data)
 
     def list_applications(self) -> list[ApplicationRecord]:
         values = self._read().get("applications", {}).values()
         return [ApplicationRecord.from_dict(item) for item in values]
+
+    def save_task(self, task: dict[str, str]) -> None:
+        if task["status"] not in TASK_STATUSES:
+            raise ValueError("unsupported task status")
+        with self._lock:
+            data = self._read()
+            data.setdefault("tasks", {})[task["task_id"]] = task.copy()
+            self._write(data)
+
+    def load_task(self, task_id: str) -> dict[str, str] | None:
+        task = self._read().get("tasks", {}).get(task_id)
+        return dict(task) if task else None
+
+    def list_active_tasks(self) -> list[dict[str, Any]]:
+        return [dict(task) for task in self._read().get("tasks", {}).values()
+                if task.get("status") in ACTIVE_TASK_STATUSES]
+
+    def encrypt_task_contact(self, contact: dict[str, str]) -> str:
+        return self._profile_cipher().encrypt_fields(contact)
+
+    def decrypt_task_contact(self, token: str) -> dict[str, str]:
+        return self._profile_cipher(False).decrypt_fields(token)
+
+    def save_article_task(self, task: dict[str, Any]) -> None:
+        with self._lock:
+            data = self._read()
+            data.setdefault("article_tasks", {})[task["task_id"]] = task.copy()
+            self._write(data)
+
+    def load_article_task(self, task_id: str) -> dict[str, Any] | None:
+        task = self._read().get("article_tasks", {}).get(task_id)
+        return dict(task) if task else None
 
     def summarize_applications(
         self,
@@ -132,6 +216,232 @@ class JsonStateStore:
         finally:
             if os.path.exists(temp_name):
                 os.unlink(temp_name)
+
+
+class PostgresStateStore(JsonStateStore):
+    """Store the existing state document in PostgreSQL."""
+
+    def __init__(self, database_url: str, direct_url: str,
+                 key_path: str | Path = ".openhaven/profile.key"):
+        try:
+            import psycopg
+        except ImportError as exc:
+            raise RuntimeError("请先安装数据库依赖：pip install -e '.[db]'") from exc
+        self._psycopg = psycopg
+        self._lock = threading.RLock()
+        self.database_url = database_url
+        self._profile_key_path = Path(key_path)
+        self._cipher: ProfileCipher | None = None
+        self._user_id = local_user_id(self._profile_key_path.parent)
+        user_uuid = uuid.UUID(self.user_id)
+        with psycopg.connect(direct_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS openhaven_state "
+                    "(id smallint PRIMARY KEY CHECK (id = 1), data jsonb NOT NULL)"
+                )
+                cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS openhaven_users ("
+                    "id uuid PRIMARY KEY, identity_source text NOT NULL, "
+                    "created_at timestamptz NOT NULL DEFAULT now())"
+                )
+                cursor.execute(
+                    "INSERT INTO openhaven_users (id, identity_source) VALUES (%s, 'local_os') "
+                    "ON CONFLICT (id) DO NOTHING", (user_uuid,)
+                )
+                cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS candidate_info ("
+                    "user_id uuid PRIMARY KEY REFERENCES openhaven_users(id), "
+                    "encrypted_data text, "
+                    "updated_at timestamptz NOT NULL DEFAULT now())"
+                )
+                cursor.execute("ALTER TABLE candidate_info ADD COLUMN IF NOT EXISTS encrypted_data text")
+                cursor.execute("ALTER TABLE candidate_info ADD COLUMN IF NOT EXISTS user_id uuid")
+                cursor.execute(
+                    "SELECT column_name FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() AND table_name = 'candidate_info'"
+                )
+                columns = {row[0] for row in cursor.fetchall()}
+                if "id" in columns:
+                    cursor.execute(
+                        "UPDATE candidate_info SET user_id = %s WHERE id = 1 AND user_id IS NULL",
+                        (user_uuid,),
+                    )
+                cursor.execute("SELECT encrypted_data FROM candidate_info WHERE user_id = %s", (user_uuid,))
+                encrypted_row = cursor.fetchone()
+                token = encrypted_row[0] if encrypted_row else None
+                if token:
+                    self._profile_cipher(False).decrypt(token)
+                elif {"name", "email", "phone"} <= columns:
+                    cursor.execute("SELECT name, email, phone FROM candidate_info WHERE user_id = %s", (user_uuid,))
+                    legacy_row = cursor.fetchone()
+                    if legacy_row:
+                        info = normalize_candidate_info(dict(zip(("name", "email", "phone"), legacy_row)))
+                        token = self._profile_cipher().encrypt(info)
+                        cursor.execute(
+                            "UPDATE candidate_info SET encrypted_data = %s WHERE user_id = %s",
+                            (token, user_uuid),
+                        )
+                cursor.execute("SELECT data->'candidate_info' FROM openhaven_state WHERE id = 1")
+                legacy_state = cursor.fetchone()
+                if legacy_state and legacy_state[0] is not None:
+                    if not token:
+                        token = self._profile_cipher().encrypt(legacy_state[0])
+                        cursor.execute(
+                            "INSERT INTO candidate_info (user_id, encrypted_data) VALUES (%s, %s) "
+                            "ON CONFLICT (user_id) DO UPDATE SET encrypted_data = EXCLUDED.encrypted_data",
+                            (user_uuid, token),
+                        )
+                    cursor.execute(
+                        "UPDATE openhaven_state SET data = data - 'candidate_info' "
+                        "WHERE id = 1"
+                    )
+                if "id" in columns:
+                    cursor.execute("ALTER TABLE candidate_info DROP CONSTRAINT IF EXISTS candidate_info_pkey")
+                    cursor.execute("ALTER TABLE candidate_info DROP COLUMN id")
+                    cursor.execute("ALTER TABLE candidate_info ALTER COLUMN user_id SET NOT NULL")
+                    cursor.execute("ALTER TABLE candidate_info ADD CONSTRAINT candidate_info_pkey PRIMARY KEY (user_id)")
+                    cursor.execute(
+                        "ALTER TABLE candidate_info ADD CONSTRAINT candidate_info_user_id_fkey "
+                        "FOREIGN KEY (user_id) REFERENCES openhaven_users(id)"
+                    )
+                cursor.execute(
+                    "ALTER TABLE candidate_info DROP COLUMN IF EXISTS name, "
+                    "DROP COLUMN IF EXISTS email, DROP COLUMN IF EXISTS phone"
+                )
+                cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS async_tasks ("
+                    "task_id varchar(32) PRIMARY KEY, task_type text NOT NULL, "
+                    "status text NOT NULL, data jsonb NOT NULL, "
+                    "created_at timestamptz NOT NULL DEFAULT now(), "
+                    "updated_at timestamptz NOT NULL DEFAULT now(), "
+                    "finished_at timestamptz)"
+                )
+                cursor.execute("SELECT to_regclass('application_tasks'), to_regclass('article_read_tasks')")
+                application_table, article_table = cursor.fetchone()
+                if application_table:
+                    cursor.execute(
+                        "INSERT INTO async_tasks "
+                        "(task_id, task_type, status, data, created_at, updated_at, finished_at) "
+                        "SELECT task_id, 'application', status, "
+                        "jsonb_build_object('task_id', task_id, 'record_id', record_id, "
+                        "'role', role, 'status', status, 'current_step', COALESCE(current_step, ''), "
+                        "'message', COALESCE(message, ''), 'company', ''), "
+                        "created_at, updated_at, finished_at FROM application_tasks "
+                        "ON CONFLICT (task_id) DO NOTHING"
+                    )
+                if article_table:
+                    cursor.execute(
+                        "INSERT INTO async_tasks "
+                        "(task_id, task_type, status, data, created_at, updated_at, finished_at) "
+                        "SELECT task_id, 'article_read', data->>'status', data, updated_at, updated_at, "
+                        "CASE WHEN data->>'status' IN ('queued', 'running', 'waiting_user') "
+                        "THEN NULL ELSE updated_at END FROM article_read_tasks "
+                        "ON CONFLICT (task_id) DO NOTHING"
+                    )
+
+    def get_candidate_info(self) -> dict[str, str]:
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT encrypted_data FROM candidate_info WHERE user_id = %s",
+                               (uuid.UUID(self.user_id),))
+                row = cursor.fetchone()
+        return self._profile_cipher(False).decrypt(row[0]) if row and row[0] else normalize_candidate_info({})
+
+    def save_candidate_info(self, value: dict[str, Any]) -> dict[str, str]:
+        info = normalize_candidate_info(value)
+        token = self._profile_cipher().encrypt(info)
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO candidate_info (user_id, encrypted_data) VALUES (%s, %s) "
+                    "ON CONFLICT (user_id) DO UPDATE SET encrypted_data = EXCLUDED.encrypted_data, "
+                    "updated_at = now()",
+                    (uuid.UUID(self.user_id), token),
+                )
+        return info
+
+    def _read(self) -> dict[str, Any]:
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT data FROM openhaven_state WHERE id = 1")
+                row = cursor.fetchone()
+        return row[0] if row else {"version": 1, "confirmed_context": {}, "applications": {}}
+
+    def _write(self, value: dict[str, Any]) -> None:
+        from psycopg.types.json import Jsonb
+
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO openhaven_state (id, data) VALUES (1, %s) "
+                    "ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data",
+                    (Jsonb(value),),
+                )
+
+    def save_task(self, task: dict[str, str]) -> None:
+        if task["status"] not in TASK_STATUSES:
+            raise ValueError("unsupported task status")
+        self._save_async_task("application", task)
+
+    def load_task(self, task_id: str) -> dict[str, str] | None:
+        return self._load_async_task("application", task_id)
+
+    def list_active_tasks(self) -> list[dict[str, Any]]:
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT data FROM async_tasks WHERE task_type = 'application' "
+                    "AND status IN ('queued', 'running', 'waiting_user')"
+                )
+                return [row[0] for row in cursor.fetchall()]
+
+    def save_article_task(self, task: dict[str, Any]) -> None:
+        self._save_async_task("article_read", task)
+
+    def load_article_task(self, task_id: str) -> dict[str, Any] | None:
+        return self._load_async_task("article_read", task_id)
+
+    def _save_async_task(self, task_type: str, task: dict[str, Any]) -> None:
+        from psycopg.types.json import Jsonb
+
+        finished = task["status"] not in ACTIVE_TASK_STATUSES
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO async_tasks (task_id, task_type, status, data, finished_at) "
+                    "VALUES (%s, %s, %s, %s, CASE WHEN %s THEN now() ELSE NULL END) "
+                    "ON CONFLICT (task_id) DO UPDATE SET "
+                    "status = EXCLUDED.status, data = EXCLUDED.data, updated_at = now(), "
+                    "finished_at = EXCLUDED.finished_at",
+                    (task["task_id"], task_type, task["status"], Jsonb(task), finished),
+                )
+
+    def _load_async_task(self, task_type: str, task_id: str) -> dict[str, Any] | None:
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT data FROM async_tasks WHERE task_id = %s AND task_type = %s",
+                    (task_id, task_type),
+                )
+                row = cursor.fetchone()
+        return row[0] if row else None
+
+
+def open_state_store(path: str | Path) -> JsonStateStore:
+    if Path(".env").exists():
+        try:
+            from dotenv import load_dotenv
+        except ImportError as exc:
+            raise RuntimeError("请先安装数据库依赖：pip install -e '.[db]'") from exc
+        load_dotenv()
+    database_url = os.getenv("DATABASE_URL")
+    if not database_url:
+        return JsonStateStore(path)
+    direct_url = os.getenv("DATABASE_URL_UNPOOLED")
+    if not direct_url:
+        raise ValueError("DATABASE_URL_UNPOOLED 未设置")
+    return PostgresStateStore(database_url, direct_url, Path(path).parent / "profile.key")
 
 
 def parse_iso_datetime(value: str) -> datetime:

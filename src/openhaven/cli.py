@@ -31,6 +31,15 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    commands = sys.argv[1:] if argv is None else argv
+    if commands and commands[0] == "serve":
+        from .web import main as web_main
+
+        return web_main(commands[1:])
+    if commands and commands[0] in {"jobs", "apply"}:
+        from .job_cli import main as job_main
+
+        return job_main(commands)
     args = build_parser().parse_args(argv)
     try:
         profile = CandidateProfile.from_dict(_read_json(args.profile))

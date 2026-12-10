@@ -1,0 +1,457 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import threading
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import date
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+from .job_apply import SiteConfig, apply_job
+from .generic_apply import _fill_contact, run_generic
+from .lark_jobs import Job
+from .storage import ApplicationRecord, JsonStateStore
+
+
+HOSPITAL_HOST = "ynrszp.mvwchina.com"
+ACTIVE_STATUSES = {"queued", "running", "waiting_user"}
+
+
+class TaskCancelled(Exception):
+    pass
+
+
+@dataclass
+class ApplicationTask:
+    task_id: str
+    job: Job
+    role: str
+    status: str = "queued"
+    message: str = "正在准备投递"
+    current_step: str = "prepare"
+    contact_token: str = field(default="", repr=False)
+    _on_change: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _resume: threading.Event = field(default_factory=threading.Event, repr=False)
+    _cancelled: bool = field(default=False, repr=False)
+
+    def snapshot(self) -> dict[str, str]:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def _snapshot_locked(self) -> dict[str, str]:
+        return {
+            "task_id": self.task_id,
+            "record_id": self.job.record_id,
+            "company": self.job.company,
+            "role": self.role,
+            "status": self.status,
+            "current_step": self.current_step,
+            "message": self.message,
+        }
+
+    def persisted_snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return self._persisted_snapshot_locked()
+
+    def _persisted_snapshot_locked(self) -> dict[str, Any]:
+        return {**self._snapshot_locked(), "job": asdict(self.job), "contact_token": self.contact_token}
+
+    def _save_locked(self) -> None:
+        if self._on_change:
+            self._on_change(self._persisted_snapshot_locked())
+
+    def update(self, status: str, message: str) -> None:
+        with self._lock:
+            if not self._cancelled:
+                self.status = status
+                self.message = message
+                self.current_step = "prepare" if status == "queued" else "open_site" if status == "running" else "finished"
+                self._save_locked()
+
+    def check_cancelled(self) -> None:
+        with self._lock:
+            if self._cancelled:
+                raise TaskCancelled
+
+    def pause(self, message: str) -> None:
+        with self._lock:
+            if self._cancelled:
+                raise TaskCancelled
+            self._resume.clear()
+            self.status = "waiting_user"
+            self.message = message
+            self.current_step = "user_action"
+            self._save_locked()
+        self._resume.wait()
+        with self._lock:
+            if self._cancelled:
+                raise TaskCancelled
+            self.status = "running"
+            self.message = "正在继续投递"
+            self.current_step = "continue"
+            self._save_locked()
+
+    def resume(self) -> dict[str, str]:
+        with self._lock:
+            if self.status != "waiting_user":
+                raise ValueError("任务当前不在待用户操作状态")
+            self.status = "running"
+            self.message = "正在继续投递"
+            self.current_step = "continue"
+            self._save_locked()
+            self._resume.set()
+        return self.snapshot()
+
+    def cancel(self) -> dict[str, str]:
+        with self._lock:
+            if self.status not in ACTIVE_STATUSES:
+                raise ValueError("任务已经结束")
+            self._cancelled = True
+            self.status = "cancelled"
+            self.message = "已取消投递"
+            self.current_step = "finished"
+            self._save_locked()
+            self._resume.set()
+        return self.snapshot()
+
+
+class ApplicationTaskManager:
+    def __init__(
+        self,
+        state: JsonStateStore,
+        browser_profile: str | Path,
+        runner: Callable[..., dict[str, str]] | None = None,
+        job_loader: Callable[[str], Job] | None = None,
+        site_loader: Callable[[str | None], SiteConfig | None] | None = None,
+    ):
+        self.state = state
+        self.browser_profile = browser_profile
+        self.runner = runner or run_application
+        self.job_loader = job_loader
+        self.site_loader = site_loader
+        self._tasks: dict[str, ApplicationTask] = {}
+        self._pending_recovery: dict[str, tuple[dict[str, str], SiteConfig | None]] = {}
+        self._lock = threading.Lock()
+
+    def start(
+        self,
+        job: Job,
+        role: str,
+        contact: dict[str, Any],
+        site: SiteConfig | None,
+    ) -> dict[str, str]:
+        if not job.application_url or urlparse(job.application_url).scheme != "https":
+            raise ValueError("此记录没有 HTTPS 投递链接")
+        if role.strip() not in (item.strip() for item in re.split(r"[,，、;；\n]+", job.roles)):
+            raise ValueError("指定岗位不在飞书记录中")
+        for saved in self.state.list_active_tasks():
+            if saved.get("record_id") == job.record_id:
+                existing = self.get(saved["task_id"])
+                if existing["status"] == "already_submitted":
+                    return existing
+                if existing["status"] in ACTIVE_STATUSES:
+                    if existing["role"] == role:
+                        return existing
+                    raise ValueError("此岗位已有投递任务，请先完成或取消")
+        with self._lock:
+            for task in self._tasks.values():
+                if task.job.record_id == job.record_id and task.snapshot()["status"] in ACTIVE_STATUSES:
+                    if task.role == role:
+                        return task.snapshot()
+                    raise ValueError("此岗位已有投递任务，请先完成或取消")
+            token = self.state.encrypt_task_contact(contact)
+            task = ApplicationTask(uuid.uuid4().hex, job, role, contact_token=token,
+                                   _on_change=self.state.save_task)
+            self.state.save_task(task.persisted_snapshot())
+            self._tasks[task.task_id] = task
+        thread = threading.Thread(
+            target=self._work,
+            args=(task, contact, site),
+            daemon=True,
+        )
+        thread.start()
+        return task.snapshot()
+
+    def get(self, task_id: str) -> dict[str, str]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+        if task is not None:
+            return task.snapshot()
+        saved = self.state.load_task(task_id)
+        if saved is None:
+            raise ValueError("投递任务不存在")
+        if saved["status"] in ACTIVE_STATUSES:
+            return self._restore(saved)
+        return self._public_snapshot(saved)
+
+    def list_active(self) -> list[dict[str, str]]:
+        return [self._public_snapshot(saved) for saved in self.state.list_active_tasks()]
+
+    @staticmethod
+    def _public_snapshot(saved: dict[str, Any]) -> dict[str, str]:
+        return {key: saved[key] for key in (
+            "task_id", "record_id", "company", "role", "status", "current_step", "message"
+        ) if key in saved}
+
+    def _restore(self, saved: dict[str, Any]) -> dict[str, str]:
+        job_data = saved.get("job")
+        if isinstance(job_data, dict):
+            job = Job(**{**job_data, "cohorts": tuple(job_data.get("cohorts") or ()),
+                         "locations": tuple(job_data.get("locations") or ())})
+        elif self.job_loader:
+            job = self.job_loader(saved["record_id"])
+        else:
+            raise ValueError("缺少岗位资料，无法恢复投递任务")
+        application_id = f"{job.record_id}:{saved['role']}"
+        if any(item.application_id == application_id and item.status == "已投递"
+               for item in self.state.list_applications()):
+            saved.update(status="already_submitted", current_step="finished",
+                         message="已在投递台账中记录，未重复提交")
+            self.state.save_task(saved)
+            return self._public_snapshot(saved)
+        token = saved.get("contact_token")
+        contact = self.state.decrypt_task_contact(token) if token else self.state.get_candidate_info()
+        site = self.site_loader(job.application_url) if self.site_loader else None
+        task = ApplicationTask(
+            saved["task_id"], job, saved["role"], status="waiting_user",
+            message="服务已重启。请先在招聘网站核对是否已提交；未提交再继续，已提交请标记为已投递。",
+            current_step="recovery_check", contact_token=token or self.state.encrypt_task_contact(contact),
+            _on_change=self.state.save_task,
+        )
+        with self._lock:
+            existing = self._tasks.get(task.task_id)
+            if existing is not None:
+                return existing.snapshot()
+            self._tasks[task.task_id] = task
+            self._pending_recovery[task.task_id] = (contact, site)
+            self.state.save_task(task.persisted_snapshot())
+        return task.snapshot()
+
+    def resume(self, task_id: str) -> dict[str, str]:
+        task = self._task(task_id)
+        with self._lock:
+            pending = self._pending_recovery.pop(task_id, None)
+        if pending is None:
+            return task.resume()
+        task.update("queued", "正在重新打开招聘网站")
+        threading.Thread(target=self._work, args=(task, *pending), daemon=True).start()
+        return task.snapshot()
+
+    def cancel(self, task_id: str) -> dict[str, str]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            self._pending_recovery.pop(task_id, None)
+        if task is None:
+            saved = self.state.load_task(task_id)
+            if saved is None:
+                raise ValueError("投递任务不存在")
+            if saved["status"] not in ACTIVE_STATUSES:
+                raise ValueError("任务已经结束")
+            saved.update(status="cancelled", current_step="finished", message="已取消投递")
+            self.state.save_task(saved)
+            return self._public_snapshot(saved)
+        return task.cancel()
+
+    def confirm_submitted(self, record_id: str, role: str) -> None:
+        with self._lock:
+            tasks = [task for task in self._tasks.values()
+                     if task.job.record_id == record_id and task.role == role
+                     and task.task_id in self._pending_recovery]
+            for task in tasks:
+                self._pending_recovery.pop(task.task_id, None)
+        for task in tasks:
+            task.update("submitted", "已在招聘网站确认投递并记录")
+
+    def _task(self, task_id: str) -> ApplicationTask:
+        with self._lock:
+            task = self._tasks.get(task_id)
+        if task is None:
+            self.get(task_id)
+            with self._lock:
+                task = self._tasks.get(task_id)
+        if task is None:
+            raise ValueError("任务已经结束")
+        return task
+
+    def _work(
+        self,
+        task: ApplicationTask,
+        contact: dict[str, Any],
+        site: SiteConfig | None,
+    ) -> None:
+        task.update("running", "正在打开招聘网站")
+        try:
+            task.check_cancelled()
+            result = self.runner(
+                task, contact, site, self.state,
+                Path(f"{self.browser_profile}-applications") / hashlib.sha256(
+                    task.job.record_id.encode("utf-8")
+                ).hexdigest()[:16],
+            )
+            status = result["status"]
+            task.update(status, result.get("detail") or {
+                "submitted": "投递成功，已记录到本地台账",
+                "already_submitted": "该岗位已投递，未重复提交",
+                "unverified": "已尝试提交，但未确认成功，请在招聘网站核实",
+            }.get(status, status))
+        except TaskCancelled:
+            task.update("cancelled", "已取消投递")
+        except Exception as exc:
+            task.update("failed", str(exc))
+
+
+def run_application(
+    task: ApplicationTask,
+    contact: dict[str, Any],
+    site: SiteConfig | None,
+    state: JsonStateStore,
+    browser_profile: str | Path,
+) -> dict[str, str]:
+    host = urlparse(task.job.application_url or "").hostname
+    if host == HOSPITAL_HOST:
+        return run_hospital(task, state, browser_profile, contact)
+    if site is None:
+        return run_generic(task, contact, state, browser_profile)
+    return apply_job(
+        task.job, task.role, contact, site, state, browser_profile,
+        check_cancelled=task.check_cancelled,
+        pause_for_upload=task.pause,
+    )
+
+
+def _visible(locator: Any) -> bool:
+    return locator.count() > 0 and locator.first.is_visible()
+
+
+def _select_option(page: Any, placeholder: str, value: str, task: ApplicationTask) -> None:
+    while True:
+        control = page.get_by_placeholder(placeholder)
+        if control.count() == 1:
+            if control.input_value().strip() == value:
+                return
+            control.click()
+            option = page.get_by_role("option", name=value, exact=True)
+            if option.count() == 1:
+                option.click()
+                return
+        task.pause(f"请在招聘网站选择“{value}”，完成后点继续")
+
+
+def _open_hospital_form(page: Any, job: Job, task: ApplicationTask) -> None:
+    form_tab = page.get_by_role("tab", name="考生报名")
+    if _visible(form_tab):
+        return
+    if not _visible(page.get_by_role("button", name="查询", exact=True)):
+        task.check_cancelled()
+        page.goto("https://ynrszp.mvwchina.com/recruitManage/applyManage", wait_until="domcontentloaded")
+    while not _visible(form_tab):
+        task.check_cancelled()
+        if "/login" in urlparse(page.url).path:
+            task.pause("请在招聘网站完成登录和验证码，完成后点继续")
+            continue
+        query = page.get_by_role("button", name="查询", exact=True)
+        if _visible(query):
+            _select_option(page, "请选择招聘单位", job.company, task)
+            query.click()
+            rows = page.locator(".el-table__body tr").filter(has_text="2027")
+            try:
+                rows.first.wait_for(state="visible", timeout=10000)
+            except Exception:
+                task.pause("未找到 2027 年招聘项目；请在网站确认项目并打开报名页，完成后点继续")
+                continue
+            if rows.count() == 1:
+                entry = rows.first.get_by_role("button", name="报名/打印报名表/打印准考证")
+                if _visible(entry):
+                    entry.click()
+        if not _visible(form_tab):
+            task.pause("请在网站阅读并自行处理报名承诺书；如项目有多个，请选择云南省第一人民医院的 2027 年项目。进入报名页后点继续")
+
+
+def run_hospital(
+    task: ApplicationTask,
+    state: JsonStateStore,
+    browser_profile: str | Path,
+    contact: dict[str, Any],
+) -> dict[str, str]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError as exc:
+        raise RuntimeError("请先安装 Playwright：pip install -e '.[apply]'") from exc
+
+    job = task.job
+    role = task.role
+    application_id = f"{job.record_id}:{role}"
+    if any(item.application_id == application_id and item.status == "已投递"
+           for item in state.list_applications()):
+        return {"status": "already_submitted"}
+    profile_dir = Path(browser_profile).expanduser().resolve()
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch_persistent_context(
+            str(profile_dir), headless=False, channel="chrome"
+        )
+        try:
+            page = browser.pages[0] if browser.pages else browser.new_page()
+            page.goto(job.application_url, wait_until="domcontentloaded")
+            task.check_cancelled()
+            while "/login" in urlparse(page.url).path or _visible(page.get_by_placeholder("验证码")):
+                task.pause("请在打开的招聘网站完成注册、登录和验证码；完成后点“继续自动投递”")
+            if urlparse(page.url).hostname != HOSPITAL_HOST:
+                raise ValueError("登录后页面域名与招聘网站不一致")
+
+            _open_hospital_form(page, job, task)
+
+            page.get_by_role("tab", name="考生报名").click()
+            _select_option(page, "请选择招聘单位", job.company, task)
+            _select_option(page, "请选择岗位名称", role, task)
+            _fill_contact(page, contact)
+
+            upload = page.locator("input[type=file]")
+            if upload.count():
+                task.pause("请在招聘网站手动上传简历及所需附件，完成后点继续")
+
+            while True:
+                task.check_cancelled()
+                save = page.get_by_role("button", name="编辑/保存")
+                if not _visible(save) or not save.is_enabled():
+                    task.pause("请检查报名表是否可编辑，完成后点继续")
+                    continue
+                success = page.get_by_text("提交成功", exact=True)
+                if _visible(success):
+                    success.wait_for(state="hidden", timeout=5000)
+                save.click()
+                try:
+                    success.wait_for(state="visible", timeout=10000)
+                    break
+                except Exception:
+                    errors = page.locator(".el-form-item__error").all_text_contents()
+                    details = "；".join(dict.fromkeys(item.strip() for item in errors if item.strip()))
+                    task.pause(f"请补全报名表必填信息及附件{f'：{details}' if details else ''}，完成后点继续")
+
+            submit = page.get_by_role("button", name="提交审核")
+            task.check_cancelled()
+            if not _visible(submit) or not submit.is_enabled():
+                return {"status": "unverified", "detail": "报名信息已保存，但提交审核按钮不可用"}
+            submit.click()
+            cancel_submit = page.get_by_role("button", name="撤销提交")
+            for _ in range(20):
+                if _visible(cancel_submit) and cancel_submit.is_enabled():
+                    state.upsert_application(ApplicationRecord(
+                        application_id=application_id,
+                        company=job.company,
+                        role=role,
+                        jd_link=job.announcement_url,
+                        applied_at=date.today().isoformat(),
+                        match_score=None,
+                        role_type="",
+                        status="已投递",
+                    ))
+                    return {"status": "submitted"}
+                page.wait_for_timeout(500)
+            return {"status": "unverified", "detail": "已点击提交审核，但未检测到已提交状态；请人工核实"}
+        finally:
+            browser.close()

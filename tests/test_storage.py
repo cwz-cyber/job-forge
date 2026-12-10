@@ -1,16 +1,72 @@
 import sys
 import tempfile
+import types
 import unittest
+import json
+import os
+import uuid
 from datetime import date
 from pathlib import Path
+from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from openhaven.storage import ApplicationRecord, JsonStateStore  # noqa: E402
+from openhaven.storage import ApplicationRecord, JsonStateStore, PostgresStateStore  # noqa: E402
 
 
 class JsonStateStoreTests(unittest.TestCase):
+    def test_candidate_info_is_saved_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "state.json")
+            self.assertEqual(store.get_candidate_info()["name"], "")
+            saved = store.save_candidate_info({
+                "name": " 张三 ", "email": "a@example.com", "phone": "13800000000",
+                "id_number": "110101199001011234", "masters_school": "示例大学",
+            })
+            self.assertEqual(saved["name"], "张三")
+            self.assertEqual(saved["masters_school"], "示例大学")
+            self.assertEqual(JsonStateStore(store.path).get_candidate_info(), saved)
+            raw = store.path.read_text(encoding="utf-8")
+            self.assertNotIn("110101199001011234", raw)
+            self.assertNotIn("张三", raw)
+            self.assertEqual(os.stat(Path(directory) / "profile.key").st_mode & 0o777, 0o600)
+            with self.assertRaisesRegex(ValueError, "不支持"):
+                store.save_candidate_info({"intended_training_direction": "法学类"})
+            self.assertEqual(store.get_candidate_info(), saved)
+
+    def test_old_local_candidate_info_is_encrypted_on_read(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            path.write_text(json.dumps({"candidate_info": {"name": "张三", "phone": "13800000000"}}), encoding="utf-8")
+            store = JsonStateStore(path)
+            self.assertEqual(store.get_candidate_info()["name"], "张三")
+            self.assertNotIn("张三", path.read_text(encoding="utf-8"))
+
+    def test_missing_profile_key_does_not_replace_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "state.json")
+            store.save_candidate_info({"id_number": "110101199001011234"})
+            key_path = Path(directory) / "profile.key"
+            key_path.unlink()
+            with self.assertRaisesRegex(ValueError, "密钥不存在"):
+                JsonStateStore(store.path).get_candidate_info()
+            self.assertFalse(key_path.exists())
+
+    def test_candidate_info_isolated_by_user_id(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            alice = JsonStateStore(path)
+            bob = JsonStateStore(path)
+            alice._user_id = str(uuid.uuid4())
+            bob._user_id = str(uuid.uuid4())
+            alice.save_candidate_info({"name": "甲"})
+            self.assertEqual(bob.get_candidate_info()["name"], "")
+            bob.save_candidate_info({"name": "乙"})
+            self.assertEqual(alice.get_candidate_info()["name"], "甲")
+            self.assertEqual(bob.get_candidate_info()["name"], "乙")
+            self.assertEqual(len(json.loads(path.read_text())["candidate_info_by_user"]), 2)
+
     def test_context_is_empty_until_explicitly_confirmed(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = JsonStateStore(Path(directory) / "state.json")
@@ -40,6 +96,65 @@ class JsonStateStoreTests(unittest.TestCase):
             self.assertEqual(summary["total"], 1)
             self.assertEqual(summary["status_counts"], {"已投递": 1})
             self.assertEqual(summary["stale_applications"][0]["days_without_update"], 27)
+
+
+class PostgresStateStoreTests(unittest.TestCase):
+    def test_candidate_info_uses_dedicated_table_and_migrates_old_state(self) -> None:
+        statements = []
+        encrypted = None
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def execute(self, query, params=None):
+                nonlocal encrypted
+                statements.append((query, params))
+                self.query = query
+                if "SET encrypted_data = %s" in query:
+                    encrypted = params[0]
+                if "INSERT INTO candidate_info (user_id, encrypted_data) VALUES" in query:
+                    encrypted = params[1]
+
+            def fetchall(self):
+                return [(item,) for item in ("id", "name", "email", "phone", "encrypted_data")]
+
+            def fetchone(self):
+                if "to_regclass" in self.query:
+                    return (None, None)
+                if "SELECT encrypted_data" in self.query:
+                    return (encrypted,)
+                if "SELECT name, email, phone" in self.query:
+                    return ("张三", "a@example.com", "13800000000")
+                return None
+
+        class Connection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def cursor(self):
+                return Cursor()
+
+        fake_psycopg = types.ModuleType("psycopg")
+        fake_psycopg.connect = lambda url: Connection()
+        with tempfile.TemporaryDirectory() as directory, patch.dict(sys.modules, {"psycopg": fake_psycopg}):
+            store = PostgresStateStore("pooled", "direct", Path(directory) / "profile.key")
+            self.assertEqual(store.get_candidate_info()["name"], "张三")
+            saved = store.save_candidate_info({"name": "李四", "email": "b@example.com", "phone": "13900000000"})
+        self.assertEqual(saved["name"], "李四")
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS candidate_info" in query for query, _ in statements))
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS openhaven_users" in query for query, _ in statements))
+        self.assertTrue(any("REFERENCES openhaven_users(id)" in query for query, _ in statements))
+        self.assertTrue(any("WHERE user_id = %s" in query and params for query, params in statements))
+        self.assertTrue(any("DROP COLUMN IF EXISTS name" in query for query, _ in statements))
+        self.assertNotIn("张三", encrypted)
+        self.assertNotIn("李四", encrypted)
 
 
 if __name__ == "__main__":
