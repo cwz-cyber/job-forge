@@ -1,17 +1,18 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from dotenv import load_dotenv
 
-DEFAULT_BASE_URL = (
-    "https://yal2at57cvq.feishu.cn/base/GtSLbyyR3aCENOsJYC6cdlsVnih"
-    "?table=tblH4au5rnBcqHgJ&view=vewFBnAr4c"
-)
+load_dotenv(Path(".env"))
+DEFAULT_BASE_URL = os.getenv("OPENHAVEN_LARK_BASE_URL", "").strip()
 JOB_FIELDS = (
     "公司名称",
     "招聘岗位",
@@ -61,6 +62,8 @@ def _items(value: Any) -> tuple[str, ...]:
 
 class LarkJobs:
     def __init__(self, base_url: str = DEFAULT_BASE_URL):
+        if not base_url:
+            raise ValueError("请在 .env 中配置 OPENHAVEN_LARK_BASE_URL，或传入 --base-url")
         self.base_url = base_url
         resolved = self._run("+url-resolve", "--url", base_url)["data"]
         self.base_token = resolved["base_token"]

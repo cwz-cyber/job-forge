@@ -13,6 +13,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from openhaven.lark_jobs import Job  # noqa: E402
+from openhaven.llm import ScriptedLLM  # noqa: E402
 from openhaven.storage import JsonStateStore  # noqa: E402
 from openhaven.web import JobWebService  # noqa: E402
 
@@ -49,6 +50,17 @@ class JobWebServiceTests(unittest.TestCase):
         self.assertEqual(result["jobs"][0]["applied_roles"], [])
         self.assertEqual(result["jobs"][0]["application_status"], "not_submitted")
 
+    def test_latest_application_task_exposes_saved_flow(self) -> None:
+        self.service.state.save_task({
+            "task_id": "a" * 32, "record_id": "rec123", "status": "submitted",
+            "application_flow": {"method": "网上报名", "steps": []},
+            "flow_source_type": "announcement", "contact_token": "private",
+        })
+        result = self.service.latest_application_task("rec123")["task"]
+        self.assertEqual(result["application_flow"]["method"], "网上报名")
+        self.assertEqual(result["flow_source_type"], "announcement")
+        self.assertNotIn("contact_token", result)
+
     def test_manual_mark_submitted_persists_for_selected_role(self) -> None:
         manual_job = Job("rec_manual", "手动投递公司", "工程师、设计师", None,
                          None, "", "", (), ())
@@ -74,13 +86,16 @@ class JobWebServiceTests(unittest.TestCase):
         self.service.state.save_task({
             "task_id": task_id, "record_id": self.job.record_id,
             "company": self.job.company, "role": "工程师", "status": "running",
-            "current_step": "open_site", "message": "正在投递", "job": self.job.to_dict(),
+            "opened_role": "AI智能体设计与开发工程师", "current_step": "open_site",
+            "message": "正在投递", "job": self.job.to_dict(),
         })
         self.assertEqual(self.service.get_task(task_id)["current_step"], "recovery_check")
         with patch("openhaven.web.LarkJobs") as source:
             source.return_value.get_job.return_value = self.job
-            self.service.mark_submitted({"record_id": self.job.record_id, "role": "工程师"})
+            result = self.service.mark_submitted({"record_id": self.job.record_id, "role": "工程师"})
         self.assertEqual(self.service.get_task(task_id)["status"], "submitted")
+        self.assertEqual(result["opened_role"], "AI智能体设计与开发工程师")
+        self.assertEqual(self.service.state.list_applications()[0].role, "AI智能体设计与开发工程师")
 
     def test_status_filter_scans_later_lark_pages(self) -> None:
         full = Job("rec_full", "已投递公司", "工程师", None, None, "", "", (), ())
@@ -120,6 +135,10 @@ class JobWebServiceTests(unittest.TestCase):
             return {"status": "submitted"}
 
         self.service.tasks.runner = fake_runner
+        self.service.tasks.flow_parser = lambda task: {
+            "source_url": task.job.application_url, "source_type": "application",
+            "flow": {"method": "网上报名", "steps": [], "note": ""},
+        }
         with patch("openhaven.web.LarkJobs") as source:
             source.return_value.get_job.return_value = self.job
             result = self.service.apply({
@@ -132,6 +151,22 @@ class JobWebServiceTests(unittest.TestCase):
                 break
             time.sleep(0.01)
         self.assertEqual(self.service.get_task(result["task_id"])["status"], "submitted")
+
+    def test_unconfigured_flow_parser_stops_before_opening_site(self) -> None:
+        opened = threading.Event()
+        self.service._model_key = ""
+        self.service.tasks.runner = lambda *args: opened.set()
+        with patch("openhaven.web.LarkJobs") as source:
+            source.return_value.get_job.return_value = self.job
+            task_id = self.service.apply({"record_id": "rec123", "role": "工程师"})["task_id"]
+        for _ in range(100):
+            if self.service.get_task(task_id)["status"] == "failed":
+                break
+            time.sleep(0.01)
+        result = self.service.get_task(task_id)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("配置解析模型", result["message"])
+        self.assertFalse(opened.is_set())
 
     def test_saved_candidate_info_is_passed_to_application(self) -> None:
         self.service.save_candidate_info({
@@ -177,16 +212,26 @@ class JobWebServiceTests(unittest.TestCase):
         self.assertEqual(result["application_mode"], "guided")
         self.assertEqual(result["required_fields"], ["name", "email", "phone"])
 
-    def test_uses_https_announcement_when_application_link_is_unavailable(self) -> None:
+    def test_announcement_does_not_replace_missing_application_link(self) -> None:
         outside = Job("rec_other", "其他公司", "工程师", "http://other.example/apply",
                       "https://other.example/notice", "", "", (), ())
         with patch("openhaven.web.LarkJobs") as source, patch.object(self.service.tasks, "start") as start:
             source.return_value.get_job.return_value = outside
+            source.return_value.list_jobs.return_value = ([outside], False)
+            self.assertFalse(self.service.list_jobs()["jobs"][0]["can_apply"])
+            with self.assertRaisesRegex(ValueError, "HTTPS 投递链接"):
+                self.service.apply({"record_id": "rec_other", "role": "工程师"})
+            start.assert_not_called()
+
+    def test_application_uses_explicit_link_after_announcement_parse(self) -> None:
+        job = Job("rec_other", "其他公司", "工程师", "https://other.example/apply",
+                  "https://other.example/notice", "", "", (), ())
+        with patch("openhaven.web.LarkJobs") as source, patch.object(self.service.tasks, "start") as start:
+            source.return_value.get_job.return_value = job
             start.return_value = {"task_id": "a" * 32}
-            self.service.apply({
-                "record_id": "rec_other", "role": "工程师",
-            })
-        self.assertEqual(start.call_args.args[0].application_url, "https://other.example/notice")
+            self.service.apply({"record_id": "rec_other", "role": "工程师"})
+        self.assertEqual(start.call_args.args[0].application_url, job.application_url)
+        self.assertEqual(start.call_args.args[0].announcement_url, job.announcement_url)
 
     def test_model_settings_change_without_returning_api_key(self) -> None:
         current = self.service.get_model_settings()
@@ -218,7 +263,7 @@ class JobWebServiceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "HTTPS"):
             self.service.configure_model({"endpoint": "http://localhost:8000", "model": "local"})
 
-    def test_article_read_prefers_job_application_url(self) -> None:
+    def test_article_read_prefers_announcement_url(self) -> None:
         with patch("openhaven.web.LarkJobs") as source, \
                 patch.object(self.service.article_tasks, "start", return_value={"task_id": "one"}) as start:
             source.return_value.get_job.return_value = SimpleNamespace(
@@ -226,12 +271,84 @@ class JobWebServiceTests(unittest.TestCase):
                 announcement_url="https://mp.weixin.qq.com/s/notice",
             )
             self.service.read_article(record_id="rec123")
-            self.assertEqual(start.call_args.args[0], "https://jobs.example/apply")
-            source.return_value.get_job.return_value.application_url = "http://jobs.example/apply"
-            self.service.read_article(record_id="rec123")
             self.assertEqual(start.call_args.args[0], "https://mp.weixin.qq.com/s/notice")
+            source.return_value.get_job.return_value.announcement_url = "http://jobs.example/notice"
+            self.service.read_article(record_id="rec123")
+            self.assertEqual(start.call_args.args[0], "https://jobs.example/apply")
             with self.assertRaises(ValueError):
                 self.service.read_article(url="https://jobs.example/apply")
+
+    def test_auto_apply_parses_announcement_before_application_link(self) -> None:
+        job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                  "https://mp.weixin.qq.com/s/notice", "", "", (), ())
+        task = SimpleNamespace(job=job, task_id="a" * 32, check_cancelled=lambda: None)
+        page = {"title": "招聘公告", "content": "网上报名，请填写申请表。",
+                "links": [], "images": []}
+        llm = ScriptedLLM([{
+            "method": "网上报名", "method_evidence": "网上报名",
+            "steps": [{"text": "填写申请表", "evidence": "请填写申请表"}], "note": "",
+        }])
+        with patch.object(self.service, "_article_llm", return_value=llm), \
+                patch("openhaven.web.web_fetch_article", return_value=page) as notice, \
+                patch("openhaven.web.web_fetch_application_page") as application:
+            parsed = self.service._parse_job_flow(task)
+        self.assertEqual(parsed["source_url"], job.announcement_url)
+        self.assertEqual(parsed["source_type"], "announcement")
+        self.assertEqual(parsed["flow"]["steps"][0]["text"], "填写申请表")
+        notice.assert_called_once_with(job.announcement_url)
+        application.assert_not_called()
+
+    def test_auto_apply_falls_back_to_application_link(self) -> None:
+        job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                  "https://mp.weixin.qq.com/s/notice", "", "", (), ())
+        task = SimpleNamespace(job=job, task_id="a" * 32, check_cancelled=lambda: None,
+                               update=lambda *args: None)
+        page = {"title": "投递页面", "content": "在线申请，请填写申请表。",
+                "links": [], "images": []}
+        llm = ScriptedLLM([{
+            "method": "在线申请", "method_evidence": "在线申请",
+            "steps": [{"text": "填写申请表", "evidence": "请填写申请表"}], "note": "",
+        }])
+        with patch.object(self.service, "_article_llm", return_value=llm), \
+                patch("openhaven.web.web_fetch_article", return_value=None), \
+                patch("openhaven.web.read_article", side_effect=RuntimeError("验证未完成")), \
+                patch("openhaven.web.web_fetch_application_page", return_value=page) as application:
+            parsed = self.service._parse_job_flow(task)
+        self.assertEqual(parsed["source_url"], job.application_url)
+        self.assertEqual(parsed["source_type"], "application")
+        application.assert_called_once_with(job.application_url)
+
+    def test_auto_apply_waits_for_browser_verification_before_parsing(self) -> None:
+        job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                  "https://mp.weixin.qq.com/s/notice", "", "", (), ())
+        messages = []
+        task = SimpleNamespace(
+            job=job, task_id="a" * 32, check_cancelled=lambda: None,
+            update=lambda status, message: messages.append(message),
+            pause=lambda message: messages.append(message),
+        )
+        page = {"title": "招聘公告", "content": "网上报名，请填写申请表。",
+                "links": [], "images": []}
+        llm = ScriptedLLM([{
+            "method": "网上报名", "method_evidence": "网上报名",
+            "steps": [{"text": "填写申请表", "evidence": "请填写申请表"}], "note": "",
+        }])
+
+        def browser_read(reader, profile):
+            self.assertEqual(reader.url, job.announcement_url)
+            self.assertIn("-applications", str(profile))
+            reader.pause("请完成微信验证，然后点“继续读取”")
+            return page
+
+        with patch.object(self.service, "_article_llm", return_value=llm), \
+                patch("openhaven.web.web_fetch_article", return_value=None), \
+                patch("openhaven.web.read_article", side_effect=browser_read) as browser, \
+                patch("openhaven.web.web_fetch_application_page") as application:
+            parsed = self.service._parse_job_flow(task)
+        self.assertEqual(parsed["source_type"], "announcement")
+        self.assertTrue(any("继续自动投递" in message for message in messages))
+        browser.assert_called_once()
+        application.assert_not_called()
 
 
 if __name__ == "__main__":

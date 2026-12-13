@@ -18,15 +18,9 @@ const applying = ref(false)
 const markingSubmitted = ref(false)
 const result = ref(null)
 const tasks = ref({})
-const articleUrl = ref('')
-const articleJobId = ref('')
-const articleInputOpen = ref(false)
-const articleTask = ref(null)
-const articleError = ref('')
-const articleStarting = ref(false)
+const latestFlowTask = ref(null)
 const pollTimers = new Map()
 const trackedTaskIds = new Set()
-let articlePollTimer = null
 
 const roles = computed(() => selectedJob.value?.roles.split(/[,，、;；\n]+/).map((item) => item.trim()).filter(Boolean) || [])
 const displayedJobs = computed(() => jobs.value.filter((job) => statusFilter.value === 'all' || (statusFilter.value === 'submitted' ? job.application_status !== 'not_submitted' : job.application_status === 'not_submitted')))
@@ -36,17 +30,12 @@ const activeTask = (value) => ['queued', 'running', 'waiting_user'].includes(val
 const task = computed(() => selectedJob.value
   ? tasks.value[selectedJob.value.record_id] || null
   : Object.values(tasks.value).find(activeTask) || null)
+const flowTask = computed(() => task.value || latestFlowTask.value)
 const taskBusy = computed(() => activeTask(task.value))
-const articleBusy = computed(() => ['queued', 'running', 'waiting_user'].includes(articleTask.value?.status))
-const articlePolling = computed(() => ['queued', 'running'].includes(articleTask.value?.status))
-const articleVisible = computed(() => selectedJob.value?.record_id === articleJobId.value)
-const articleQrGateway = computed(() => Boolean(
-  articleTask.value?.images?.length && articleTask.value?.title?.includes('二维码') && articleTask.value?.content?.includes('微信')
-))
 const labels = { name: '姓名', email: '邮箱', phone: '手机号' }
 const profileFields = new Set([
   'name', 'phone', 'email', 'id_number', 'gender', 'birth_month', 'ethnicity',
-  'native_place', 'political_status', 'highest_education',
+  'native_place', 'exam_origin', 'political_status', 'highest_education',
   'undergraduate_school', 'masters_school', 'doctorate_school',
   'undergraduate_major', 'undergraduate_major_code', 'masters_major', 'masters_major_code',
   'doctorate_major', 'doctorate_major_code', 'highest_education_period',
@@ -82,67 +71,6 @@ function addAppliedRole(recordId, role) {
     if (!job.applied_roles.includes(role)) job.applied_roles.push(role)
     const allRoles = job.roles.split(/[,，、;；\n]+/).map((item) => item.trim()).filter(Boolean)
     job.application_status = allRoles.length && allRoles.every((item) => job.applied_roles.includes(item)) ? 'submitted' : 'partial'
-  }
-}
-
-function setArticleTask(value) {
-  articleTask.value = value
-  sessionStorage.setItem('openhaven_article_task', value.task_id)
-  if (value.url && selectedJob.value?.record_id === articleJobId.value) articleUrl.value = value.url
-}
-
-async function pollArticle() {
-  if (!articleTask.value?.task_id) return
-  try {
-    const response = await fetch(`/api/articles/${articleTask.value.task_id}`)
-    const data = await response.json()
-    if (!response.ok) throw new Error(data.error || '页面状态读取失败')
-    setArticleTask(data)
-  } catch (error) {
-    articleError.value = error.message || '页面状态读取失败'
-  }
-  if (articlePolling.value) articlePollTimer = setTimeout(pollArticle, 5000)
-}
-
-async function startArticle(url, fromJob = false) {
-  const recordId = selectedJob.value?.record_id
-  if (!recordId) return
-  articleError.value = ''
-  articleStarting.value = true
-  articleJobId.value = recordId
-  articleTask.value = null
-  sessionStorage.removeItem('openhaven_article_task')
-  try {
-    const response = await fetch('/api/articles/read', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(fromJob ? { record_id: recordId } : { url }),
-    })
-    const data = await response.json()
-    if (!response.ok) throw new Error(data.error || '无法启动投递链接读取')
-    setArticleTask(data)
-    sessionStorage.setItem('openhaven_article_job', recordId)
-    articleInputOpen.value = false
-    clearTimeout(articlePollTimer)
-    if (articlePolling.value) articlePollTimer = setTimeout(pollArticle, 300)
-  } catch (error) {
-    articleError.value = error.message || '无法启动投递链接读取'
-  } finally {
-    articleStarting.value = false
-  }
-}
-
-async function articleAction(action) {
-  articleError.value = ''
-  try {
-    const response = await fetch(`/api/articles/${articleTask.value.task_id}/${action}`, { method: 'POST' })
-    const data = await response.json()
-    if (!response.ok) throw new Error(data.error || '操作失败')
-    setArticleTask(data)
-    clearTimeout(articlePollTimer)
-    if (articlePolling.value) articlePollTimer = setTimeout(pollArticle, 300)
-  } catch (error) {
-    articleError.value = error.message || '操作失败'
   }
 }
 
@@ -220,51 +148,34 @@ function selectJob(job) {
   selectedRole.value = tasks.value[job.record_id]?.role || ''
   extraContact.value = {}
   result.value = null
-  articleError.value = ''
-  articleInputOpen.value = false
-  articleUrl.value = articleJobId.value === job.record_id && articleTask.value?.url
-    ? articleTask.value.url : articleSource(job)
+  latestFlowTask.value = null
+  fetch(`/api/applications/latest?record_id=${encodeURIComponent(job.record_id)}`)
+    .then((response) => response.json())
+    .then((data) => {
+      if (selectedJob.value?.record_id === job.record_id && !data.error) latestFlowTask.value = data.task
+    }).catch(() => {})
 }
 
-async function markSubmitted() {
-  if (!selectedJob.value || !selectedRole.value) return
+async function confirmRecoveredApplication() {
+  const currentTask = task.value
+  if (!currentTask) return
   markingSubmitted.value = true
   result.value = null
   try {
     const response = await fetch('/api/applications/mark-submitted', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ record_id: selectedJob.value.record_id, role: selectedRole.value }),
+      body: JSON.stringify({ record_id: currentTask.record_id, role: currentTask.role }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '状态保存失败')
     addAppliedRole(data.record_id, data.role)
-    result.value = { type: 'success', text: `${data.role}已标记为已投递` }
-    await loadJobs(true)
+    await pollTask(currentTask.task_id)
   } catch (error) {
     result.value = { type: 'error', text: error.message || '状态保存失败' }
   } finally {
     markingSubmitted.value = false
   }
-}
-
-function articleSource(job) {
-  return [job?.application_url, job?.announcement_url].find((url) => {
-    try {
-      const parsed = new URL(url)
-      return parsed.protocol === 'https:'
-    } catch {
-      return false
-    }
-  }) || ''
-}
-
-function openArticleReader() {
-  if (articleBusy.value || articleStarting.value) return
-  const source = articleSource(selectedJob.value)
-  articleUrl.value = source
-  articleInputOpen.value = !source
-  if (source) startArticle(source, true)
 }
 
 async function submitApplication() {
@@ -320,14 +231,8 @@ onMounted(() => {
       pollTask(item.task_id)
     }
   }).catch(() => {})
-  const articleTaskId = sessionStorage.getItem('openhaven_article_task')
-  if (articleTaskId) {
-    articleJobId.value = sessionStorage.getItem('openhaven_article_job') || ''
-    articleTask.value = { task_id: articleTaskId, status: 'running', message: '正在恢复文章读取状态' }
-    pollArticle()
-  }
 })
-onUnmounted(() => { for (const timer of pollTimers.values()) clearTimeout(timer); clearTimeout(articlePollTimer) })
+onUnmounted(() => { for (const timer of pollTimers.values()) clearTimeout(timer) })
 </script>
 
 <template>
@@ -391,9 +296,10 @@ onUnmounted(() => { for (const timer of pollTimers.values()) clearTimeout(timer)
       <div class="jobs-detail-toolbar"><span>岗位详情</span><a href="/">返回首页 <el-icon><ArrowRight /></el-icon></a></div>
       <div class="jobs-detail-scroll">
         <div v-if="task" id="application-status" class="application-task" :class="task.status" role="status">
-          <div><strong>{{ taskLabels[task.status] || task.status }}</strong><p>{{ task.message }}</p><small v-if="task.company">{{ task.company }} · {{ task.role }}</small></div>
+          <div><strong>{{ taskLabels[task.status] || task.status }}</strong><p>{{ task.message }}</p><small v-if="task.company">{{ task.company }} · {{ task.opened_role || task.role }}</small></div>
           <div class="task-actions">
             <el-button v-if="task.status === 'waiting_user'" type="primary" @click="taskAction('resume')">{{ task.current_step === 'recovery_check' ? '已确认未投递，继续自动投递' : '我已完成，继续自动投递' }}</el-button>
+            <el-button v-if="task.status === 'waiting_user' && task.current_step === 'recovery_check'" :loading="markingSubmitted" @click="confirmRecoveredApplication">已提交，记录结果</el-button>
             <el-button v-if="taskBusy" @click="taskAction('cancel')">取消任务</el-button>
           </div>
         </div>
@@ -407,50 +313,19 @@ onUnmounted(() => { for (const timer of pollTimers.values()) clearTimeout(timer)
             <div class="detail-meta"><span>届次：{{ selectedJob.cohorts.join('、') || '未注明' }}</span><span>地点：{{ selectedJob.locations.join('、') || '未注明' }}</span><span>截止：{{ selectedJob.deadline || '未注明' }}</span></div>
             <p class="detail-roles">招聘岗位：{{ selectedJob.roles }}</p>
             <p v-if="selectedJob.major_requirement" class="detail-roles">专业要求：{{ selectedJob.major_requirement }}</p>
-            <div class="detail-links"><a v-if="selectedJob.announcement_url" :href="selectedJob.announcement_url" target="_blank" rel="noopener noreferrer">查看公告 ↗</a><el-button type="primary" plain :loading="articleStarting && articleVisible" :disabled="articleBusy || articleStarting" @click="openArticleReader">解析投递流程</el-button><a v-if="selectedJob.application_url" :href="selectedJob.application_url" target="_blank" rel="noopener noreferrer">打开投递链接 ↗</a></div>
-            <section v-if="articleInputOpen || (articleVisible && (articleTask || articleError)) || ((articleBusy || articleStarting) && !articleVisible)" class="article-inline" aria-label="投递流程解析">
-              <form v-if="articleInputOpen" class="wechat-read-form" @submit.prevent="startArticle(articleUrl.trim())">
-                <input v-model="articleUrl" type="url" required aria-label="微信公众号文章链接" placeholder="粘贴 https://mp.weixin.qq.com/s/…" />
-                <el-button type="primary" native-type="submit" :loading="articleStarting" :disabled="articleBusy">开始解析</el-button>
-              </form>
-              <p v-if="articleInputOpen" class="jobs-note">该岗位未提供可读取的 HTTPS 链接，可手动填写公众号文章链接。需要验证时，在打开的浏览器完成后点“继续读取”。</p>
-              <p v-if="(articleBusy || articleStarting) && !articleVisible" class="jobs-note">其他岗位的解析任务正在进行，请先回到该岗位完成或取消任务。</p>
-              <p v-if="articleVisible && articleError" class="jobs-error" role="alert">{{ articleError }}</p>
-              <div v-if="articleVisible && articleTask && articleTask.status !== 'completed'" class="application-task" :class="articleTask.status" role="status">
-                <div><strong>{{ { queued: '准备中', running: '解析中', waiting_user: '待用户验证', completed: '解析完成', failed: '解析失败', cancelled: '已取消' }[articleTask.status] || articleTask.status }}</strong><p>{{ articleTask.message }}</p><small v-if="articleTask.read_method">读取方式：{{ articleTask.read_method === 'webfetch' ? 'WebFetch' : '浏览器' }}</small></div>
-                <div class="task-actions">
-                  <el-button v-if="articleTask.status === 'waiting_user'" type="primary" @click="articleAction('resume')">我已完成，继续读取</el-button>
-                  <el-button v-if="articleBusy" @click="articleAction('cancel')">取消</el-button>
-                </div>
-              </div>
-              <div v-if="articleVisible && articleTask?.status === 'completed'" class="wechat-article-result">
-                <p class="jobs-note">解析来源：{{ articleTask.url === selectedJob.application_url ? '投递链接' : articleTask.url === selectedJob.announcement_url ? '公告链接' : '手动链接' }} <a :href="articleTask.url" target="_blank" rel="noopener noreferrer">打开来源 ↗</a></p>
-                <div v-if="articleQrGateway" class="qr-gateway">
-                  <img :src="articleTask.images[0]" alt="投递页面二维码" />
-                  <div><strong>当前只读取到扫码入口</strong><p>招聘网站要求在微信中扫码并授权。扫码后的岗位及报名内容尚未读取，下面的流程只依据当前入口页。</p></div>
-                </div>
-                <div v-if="articleTask.application_flow" class="wechat-flow">
-                  <strong>投递流程 · {{ articleTask.application_flow.method }}<span v-if="articleTask.application_flow.parser === 'llm'">（大模型解析）</span></strong>
-                  <ol v-if="articleTask.application_flow.steps?.length"><li v-for="(step, index) in articleTask.application_flow.steps" :key="index">{{ step.text }}<small>原文依据：{{ step.evidence }}</small></li></ol>
-                  <p v-else class="jobs-note">投递页面中未识别到明确步骤，请核对下方原文。</p>
-                  <p v-if="articleTask.application_flow.note" class="jobs-warning">{{ articleTask.application_flow.note }}</p>
-                </div>
-                <h3>{{ articleTask.title || '投递页面' }}</h3>
-                <strong>页面正文</strong>
-                <div v-if="articleTask.content" class="source-content">{{ articleTask.content }}</div>
-                <p v-else class="jobs-note">该页面没有可提取的正文，请查看下方图片或打开来源链接。</p>
-                <div v-if="articleTask.links?.length"><strong>页面链接</strong><a v-for="link in articleTask.links" :key="link.url" :href="link.url" target="_blank" rel="noopener noreferrer">{{ link.text || link.url }} ↗</a></div>
-                <div v-if="articleTask.images?.length"><strong>页面图片（{{ articleTask.images.length }}）</strong><a v-for="(imageUrl, index) in articleTask.images" :key="imageUrl" class="source-image-link" :href="imageUrl" target="_blank" rel="noopener noreferrer"><img :src="imageUrl" :alt="`页面图片 ${index + 1}`" loading="lazy" /><span>查看原图 {{ index + 1 }} ↗</span></a><p v-if="articleTask.image_ocr_note" class="jobs-warning">{{ articleTask.image_ocr_note }}</p><template v-if="articleTask.image_texts?.length"><strong>图片识别文字（请核对原图）</strong><pre v-for="item in articleTask.image_texts" :key="item.index">图片 {{ item.index }}：
-{{ item.text }}</pre></template></div>
-              </div>
+            <div v-if="selectedJob.announcement_url" class="detail-links"><a :href="selectedJob.announcement_url" target="_blank" rel="noopener noreferrer">查看公告 ↗</a></div>
+            <section v-if="flowTask?.application_flow?.method" class="application-flow-result" aria-label="投递流程解析结果">
+              <div class="application-flow-heading"><strong>投递流程解析</strong><span>来源：{{ flowTask.flow_source_type === 'announcement' ? '招聘公告' : '投递链接' }}</span></div>
+              <p>投递方式：{{ flowTask.application_flow.method }}</p>
+              <ol v-if="flowTask.application_flow.steps?.length"><li v-for="(step, index) in flowTask.application_flow.steps" :key="index">{{ step.text }}<small>原文依据：{{ step.evidence }}</small></li></ol>
+              <p v-if="flowTask.application_flow.note" class="jobs-warning">{{ flowTask.application_flow.note }}</p>
             </section>
-            <p v-if="!selectedJob.can_apply" class="jobs-warning">该记录没有可用的 HTTPS 链接，请通过公告确认投递方式。</p>
+            <p v-if="!selectedJob.can_apply" class="jobs-warning">该记录没有可用的 HTTPS 投递链接，请通过公告确认投递方式。</p>
             <div class="detail-status-control">
               <label>投递岗位
                 <select v-model="selectedRole"><option value="" disabled>请选择具体岗位</option><option v-for="role in roles" :key="role" :value="role">{{ role }}</option></select>
               </label>
               <span v-if="selectedRole" class="detail-status" :class="{ submitted: selectedRoleApplied }">{{ selectedRoleApplied ? '已投递' : '待投递' }}</span>
-              <el-button type="primary" plain :loading="markingSubmitted" :disabled="!selectedRole || selectedRoleApplied || (taskBusy && task?.current_step !== 'recovery_check')" @click="markSubmitted">标记为已投递</el-button>
             </div>
             <p v-if="selectedJob.applied_roles?.length" class="jobs-note">已投递岗位：{{ selectedJob.applied_roles.join('、') }}</p>
             <form v-if="selectedJob.can_apply" :key="selectedJob.record_id" class="apply-form" @submit.prevent="submitApplication">

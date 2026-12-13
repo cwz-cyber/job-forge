@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from openhaven.form_autofill import _field_key, _fill_city_picker, _fill_month_picker, fill_known_fields  # noqa: E402
+from openhaven.form_autofill import _field_key, _fill_ant_month_picker, _fill_city_picker, _fill_month_picker, fill_known_fields  # noqa: E402
 
 
 def item(identifier, label, *, kind="text", tag="input", value="", option="", name=None,
@@ -28,6 +28,7 @@ class FormAutofillTests(unittest.TestCase):
         self.assertIsNone(_field_key("个人承诺书"))
         self.assertIsNone(_field_key("紧急联系人姓名"))
         self.assertIsNone(_field_key("上一份工作职位名称"))
+        self.assertEqual(_field_key("生源地（高考所在省市）"), "exam_origin")
 
     def test_fills_questionnaire_and_ordinary_form_without_replacing_answers(self) -> None:
         fields = [
@@ -86,6 +87,86 @@ class FormAutofillTests(unittest.TestCase):
                 raise AssertionError("重复字段不应填写")
 
         self.assertEqual(fill_known_fields(Page(), {"name": "张三"}), [])
+
+    def test_fills_idless_fields_and_radio_without_for_label(self) -> None:
+        fields = [
+            item("", "姓名"),
+            item("", "手机号", value="中国大陆(86)"),
+            item("", "手机号"),
+            item("", "性别", kind="radio", option="男", name="sex"),
+            item("", "性别", kind="radio", option="女", name="sex"),
+        ]
+        for index, field in enumerate(fields):
+            field["index"] = index
+        events = []
+
+        class Locator:
+            def __init__(self, index=None, count=None):
+                self.index = index
+                self._count = count
+
+            def count(self):
+                return self._count if self._count is not None else (len(fields) if self.index is None else 1)
+
+            def nth(self, index):
+                return Locator(index)
+
+            def fill(self, value):
+                events.append((self.index, value))
+
+            def check(self, **kwargs):
+                events.append((self.index, "checked"))
+
+        class Page:
+            def evaluate(self, script):
+                return fields
+
+            def locator(self, selector):
+                if selector == "input, textarea, select":
+                    return Locator()
+                return Locator(count=2 if selector == '[name="sex"]' else 0)
+
+        self.assertEqual(fill_known_fields(Page(), {
+            "name": "张三", "phone": "13800000000", "gender": "男",
+        }), ["name", "phone", "gender"])
+        self.assertEqual(events, [(0, "张三"), (2, "13800000000"), (3, "checked")])
+
+    def test_tupu_phone_date_and_exam_origin(self) -> None:
+        fields = [
+            item("country", "手机号"), item("number", "手机号"),
+            item("birthday", "出生日期"), item("origin", "生源地（高考所在省市）"),
+        ]
+        fields[0]["x"], fields[1]["x"] = 10, 300
+        events = []
+
+        class Locator:
+            def __init__(self, selector):
+                self.selector = selector
+
+            def count(self):
+                return 1
+
+            def fill(self, value):
+                events.append((self.selector, value))
+
+        class Page:
+            url = "https://careersite.tupu360.com/iscas/resume/applicationView"
+
+            def evaluate(self, script):
+                return fields
+
+            def locator(self, selector):
+                return Locator(selector)
+
+        filled = fill_known_fields(Page(), {
+            "phone": "13800000000", "birth_month": "1949-12", "exam_origin": "山东省济南市",
+        })
+        self.assertEqual(filled, ["phone", "birth_month", "exam_origin"])
+        self.assertEqual(events, [
+            ('[id="number"]', "13800000000"),
+            ('[id="birthday"]', "1949-12"),
+            ('[id="origin"]', "山东省济南市"),
+        ])
 
     def test_fills_standard_labelled_form(self) -> None:
         events = []
@@ -173,6 +254,43 @@ class FormAutofillTests(unittest.TestCase):
         self.assertEqual(events.count(".laydate-prev-y"), 2)
         self.assertIn('.laydate-year-list li[lay-ym="1990"]', events)
         self.assertIn('.laydate-month-list li[lay-ym="0"]', events)
+
+    def test_ant_month_picker_navigates_year_and_selects_month(self) -> None:
+        state = {"year": 2026, "value": "", "month": None}
+
+        class Locator:
+            def __init__(self, selector, index=None):
+                self.selector, self.index = selector, index
+
+            def count(self):
+                return 12 if self.selector == "a.ant-calendar-month-panel-month:visible" else 1
+
+            def locator(self, selector):
+                return Locator(selector)
+
+            def nth(self, index):
+                return Locator(self.selector, index)
+
+            def inner_text(self):
+                return str(state["year"])
+
+            def click(self):
+                if self.selector.endswith("prev-year-btn"):
+                    state["year"] -= 1
+                elif self.selector == "a.ant-calendar-month-panel-month:visible":
+                    state["month"] = self.index + 1
+                    state["value"] = f'{state["year"]}-{state["month"]:02d}'
+
+            def input_value(self):
+                return state["value"]
+
+        class Page:
+            def locator(self, selector):
+                return Locator(selector)
+
+        self.assertTrue(_fill_ant_month_picker(Page(), Locator("field"), "1990-01"))
+        self.assertEqual(state["year"], 1990)
+        self.assertEqual(state["month"], 1)
 
     def test_city_picker_selects_province_and_city(self) -> None:
         events = []

@@ -15,6 +15,71 @@ from openhaven.storage import ApplicationRecord, JsonStateStore  # noqa: E402
 
 
 class ApplicationTaskTests(unittest.TestCase):
+    def test_flow_is_parsed_before_application_runs(self) -> None:
+        calls = []
+
+        def parse_flow(task):
+            calls.append("parse")
+            return {"source_url": task.job.announcement_url, "source_type": "announcement",
+                    "flow": {"method": "网上报名", "steps": [], "note": ""}}
+
+        def runner(task, *_):
+            calls.append("apply")
+            self.assertEqual(task.snapshot()["application_flow"]["method"], "网上报名")
+            self.assertEqual(task.job.application_url, "https://jobs.example/apply")
+            return {"status": "unverified"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ApplicationTaskManager(
+                JsonStateStore(Path(directory) / "state.json"), Path(directory) / "browser",
+                runner=runner, flow_parser=parse_flow,
+            )
+            job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                      "https://jobs.example/notice", "", "", (), ())
+            task_id = manager.start(job, "工程师", {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(task_id)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(task_id)["status"], "unverified")
+            self.assertEqual(calls, ["parse", "apply"])
+            self.assertEqual(manager.get(task_id)["flow_source_url"], job.announcement_url)
+            self.assertEqual(manager.get(task_id)["flow_source_type"], "announcement")
+
+    def test_flow_verification_pauses_before_application(self) -> None:
+        opened = threading.Event()
+
+        def parse_flow(task):
+            task.pause("请完成公告验证，然后继续自动投递")
+            return {"source_url": task.job.announcement_url, "source_type": "announcement",
+                    "flow": {"method": "网上报名", "steps": [], "note": ""}}
+
+        def runner(*args):
+            opened.set()
+            return {"status": "unverified"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            manager = ApplicationTaskManager(
+                JsonStateStore(Path(directory) / "state.json"), Path(directory) / "browser",
+                runner=runner, flow_parser=parse_flow,
+            )
+            job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                      "https://mp.weixin.qq.com/s/notice", "", "", (), ())
+            task_id = manager.start(job, "工程师", {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(task_id)["status"] == "waiting_user":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(task_id)["status"], "waiting_user")
+            self.assertFalse(opened.is_set())
+            manager.resume(task_id)
+            self.assertTrue(opened.wait(2))
+            for _ in range(100):
+                if manager.get(task_id)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(task_id)["status"], "unverified")
+
     def test_accepts_role_from_dunhao_separated_list(self) -> None:
         finished = threading.Event()
 
@@ -32,11 +97,17 @@ class ApplicationTaskTests(unittest.TestCase):
             result = manager.start(job, "气象机务岗", {}, None)
             self.assertEqual(result["role"], "气象机务岗")
             self.assertTrue(finished.wait(2))
+            for _ in range(100):
+                if manager.get(result["task_id"])["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(result["task_id"])["status"], "unverified")
 
     def test_waits_for_user_and_resumes_same_worker(self) -> None:
         completed = threading.Event()
 
         def runner(task, contact, site, state, browser_profile):
+            task.set_opened_role("AI智能体设计与开发工程师")
             task.pause("请完成验证码登录")
             completed.set()
             return {"status": "submitted"}
@@ -55,8 +126,10 @@ class ApplicationTaskTests(unittest.TestCase):
                     break
                 time.sleep(0.01)
             self.assertEqual(manager.get(task_id)["status"], "waiting_user")
+            self.assertEqual(manager.get(task_id)["opened_role"], "AI智能体设计与开发工程师")
             self.assertIn("验证码", manager.get(task_id)["message"])
             self.assertEqual(state.load_task(task_id)["status"], "waiting_user")
+            self.assertEqual(state.load_task(task_id)["opened_role"], "AI智能体设计与开发工程师")
             manager.resume(task_id)
             self.assertTrue(completed.wait(2))
             for _ in range(100):

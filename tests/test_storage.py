@@ -16,6 +16,17 @@ from openhaven.storage import ApplicationRecord, JsonStateStore, PostgresStateSt
 
 
 class JsonStateStoreTests(unittest.TestCase):
+    def test_latest_task_for_record_keeps_parsed_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "state.json")
+            store.save_task({"task_id": "a" * 32, "record_id": "rec1", "status": "submitted",
+                             "application_flow": {"method": "网上报名"}})
+            store.save_task({"task_id": "b" * 32, "record_id": "rec2", "status": "submitted"})
+            store.save_task({"task_id": "c" * 32, "record_id": "rec1", "status": "failed",
+                             "application_flow": {"method": "邮箱投递"}})
+            self.assertEqual(store.latest_task_for_record("rec1")["application_flow"]["method"], "邮箱投递")
+            self.assertIsNone(store.latest_task_for_record("missing"))
+
     def test_candidate_info_is_saved_and_validated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = JsonStateStore(Path(directory) / "state.json")

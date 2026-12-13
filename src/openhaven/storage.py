@@ -146,6 +146,11 @@ class JsonStateStore:
         task = self._read().get("tasks", {}).get(task_id)
         return dict(task) if task else None
 
+    def latest_task_for_record(self, record_id: str) -> dict[str, Any] | None:
+        tasks = self._read().get("tasks", {}).values()
+        return next((dict(task) for task in reversed(list(tasks))
+                     if task.get("record_id") == record_id), None)
+
     def list_active_tasks(self) -> list[dict[str, Any]]:
         return [dict(task) for task in self._read().get("tasks", {}).values()
                 if task.get("status") in ACTIVE_TASK_STATUSES]
@@ -386,6 +391,17 @@ class PostgresStateStore(JsonStateStore):
 
     def load_task(self, task_id: str) -> dict[str, str] | None:
         return self._load_async_task("application", task_id)
+
+    def latest_task_for_record(self, record_id: str) -> dict[str, Any] | None:
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT data FROM async_tasks WHERE task_type = 'application' "
+                    "AND data->>'record_id' = %s ORDER BY created_at DESC LIMIT 1",
+                    (record_id,),
+                )
+                row = cursor.fetchone()
+        return row[0] if row else None
 
     def list_active_tasks(self) -> list[dict[str, Any]]:
         with self._psycopg.connect(self.database_url) as connection:

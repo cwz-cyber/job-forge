@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+import time
+from contextlib import closing
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -29,10 +32,97 @@ def _active_page(browser: Any, current: Any) -> Any:
     for candidate in reversed(browser.pages):
         if candidate.is_closed():
             continue
+        parsed = urlparse(candidate.url)
+        if (parsed.hostname == "careersite.tupu360.com"
+                and "/resume/applicationView" in parsed.path
+                and candidate.locator("input:visible").count()):
+            return candidate
+    for candidate in reversed(browser.pages):
+        if candidate.is_closed():
+            continue
         if candidate.url.startswith(("about:blank", "chrome://newtab")):
             continue
         return candidate
     return current
+
+
+def _recent_form_visit(profile: Path, host: str | None) -> tuple[str, int] | None:
+    history = profile / "Default" / "History"
+    if not history.exists() or not host:
+        return None
+    since = int((time.time() + 11644473600 - 86400) * 1_000_000)
+    try:
+        with closing(sqlite3.connect(history.resolve().as_uri() + "?immutable=1", uri=True)) as connection:
+            urls = connection.execute(
+                "SELECT url, last_visit_time FROM urls WHERE last_visit_time > ? ORDER BY last_visit_time DESC LIMIT 100",
+                (since,),
+            ).fetchall()
+    except sqlite3.Error:
+        return None
+    for url, visited_at in urls:
+        parsed = urlparse(url)
+        if (parsed.scheme == "https" and parsed.hostname == host
+                and "/resume/applicationView" in parsed.path):
+            return url, visited_at
+    return None
+
+
+def _try_saved_login(page: Any) -> bool:
+    parsed = urlparse(page.url)
+    if parsed.hostname != "careersite.tupu360.com" or not LOGIN_PATH.search(parsed.path):
+        return False
+    email = page.get_by_placeholder("请输入您的注册邮箱", exact=True)
+    password = page.get_by_placeholder("请输入您的密码", exact=True)
+    submit = page.get_by_role("button", name="登录", exact=True)
+    if (email.count() != 1 or password.count() != 1 or submit.count() != 1
+            or not email.is_visible() or not password.is_visible()):
+        return False
+    captcha = page.locator('input[placeholder*="验证码"]:visible, input[name*="captcha"]:visible')
+    if captcha.count():
+        return False
+    try:
+        if not email.input_value().strip() or not password.input_value().strip():
+            email.click()
+            email.press("ArrowDown")
+            email.press("Enter")
+        if not LOGIN_PATH.search(urlparse(page.url).path):
+            return True
+        if not email.input_value().strip() or not password.input_value().strip():
+            password.click()
+            password.press("ArrowDown")
+            password.press("Enter")
+        if not LOGIN_PATH.search(urlparse(page.url).path):
+            return True
+        if not email.input_value().strip() or not password.input_value().strip() or not submit.is_enabled():
+            return False
+        submit.click()
+        page.wait_for_url(lambda url: not LOGIN_PATH.search(urlparse(str(url)).path), timeout=10000)
+    except Exception:
+        return False
+    return True
+
+
+def _restore_tupu_draft(page: Any) -> bool:
+    parsed = urlparse(page.url)
+    if parsed.hostname != "careersite.tupu360.com" or "/resume/applicationView" not in parsed.path:
+        return False
+    return bool(page.evaluate("""() => {
+      const clean = node => (node?.textContent || '').replace(/\\s+/g, '').trim();
+      const visible = node => !!node.getClientRects().length;
+      const titles = [...document.querySelectorAll('*')].filter(node =>
+        visible(node) && clean(node) === '是否需要恢复草稿数据'
+        && ![...node.children].some(child => clean(child) === '是否需要恢复草稿数据'));
+      if (titles.length !== 1) return false;
+      for (let root = titles[0], depth = 0; root && depth < 10; root = root.parentElement, depth++) {
+        const buttons = [...root.querySelectorAll('button, [role="button"]')]
+          .filter(node => visible(node) && clean(node) === '确认' && !node.disabled);
+        if (buttons.length === 1) {
+          buttons[0].click();
+          return true;
+        }
+      }
+      return false;
+    }"""))
 
 
 def _success(page: Any) -> bool:
@@ -45,6 +135,55 @@ def _role_visible(page: Any, role: str) -> bool:
         return True
     headings = page.locator("h1,h2")
     return any(role in text for text in headings.all_text_contents()[:10]) if headings.count() else False
+
+
+def _opened_role(page: Any) -> str:
+    value = page.evaluate("""() => {
+      const text = node => (node?.textContent || '').replace(/\\s+/g, '').replace(/^\\*/, '');
+      const roles = new Set();
+      for (const input of document.querySelectorAll('input')) {
+        if (!input.value?.trim() || !input.getClientRects().length) continue;
+        let parent = input.parentElement;
+        for (let depth = 0; parent && depth < 6; depth++, parent = parent.parentElement) {
+          if (parent.querySelectorAll('input').length !== 1) continue;
+          if ([...parent.querySelectorAll('label, [class*="label"], [class*="Label"], span, div')]
+              .some(node => (node.matches('label, [class*="label"], [class*="Label"]')
+                              || node.children.length === 0) && text(node) === '应聘职位')) {
+            roles.add(input.value.trim());
+            break;
+          }
+        }
+      }
+      if (!roles.size) {
+        const inputs = [...document.querySelectorAll('input')]
+          .filter(input => input.value?.trim() && input.getClientRects().length);
+        for (const label of document.querySelectorAll('label, span, div')) {
+          if (!label.getClientRects().length || text(label) !== '应聘职位') continue;
+          const input = inputs.find(item => label.compareDocumentPosition(item) & Node.DOCUMENT_POSITION_FOLLOWING);
+          const gap = input && input.getBoundingClientRect().top - label.getBoundingClientRect().bottom;
+          if (input && gap >= -20 && gap < 160) {
+            roles.add(input.value.trim());
+          }
+        }
+      }
+      if (!roles.size) {
+        for (const title of document.querySelectorAll('h1, h2, h3, .position-title, .position-name, .job-title, .job-name')) {
+          const value = text(title);
+          if (title.getClientRects().length && value.length < 80
+              && /工程师|研究员|开发|设计|产品经理|实习/.test(value)) roles.add(value);
+        }
+      }
+      return roles.size === 1 ? [...roles][0] : '';
+    }""")
+    if isinstance(value, str) and value:
+        return value
+    if "/resume/applicationView" not in urlparse(page.url).path:
+        return ""
+    lines = [line.strip() for line in page.locator("body").inner_text().splitlines()[:40]]
+    roles = list(dict.fromkeys(line for line in lines if len(line) < 80
+                               and re.search(r"工程师|研究员|开发|设计|产品经理|实习", line)
+                               and not re.search(r"招聘岗位|职位描述|专业要求|岗位要求", line)))
+    return roles[0] if len(roles) == 1 else ""
 
 
 def _button(page: Any, pattern: re.Pattern[str]) -> Any | None:
@@ -117,8 +256,8 @@ def run_generic(task: Any, contact: dict[str, Any],
     except ImportError as exc:
         raise RuntimeError("请先安装 Playwright：pip install -e '.[apply]'") from exc
 
-    job, role = task.job, task.role
-    application_id = f"{job.record_id}:{role}"
+    job, requested_role = task.job, task.role
+    application_id = f"{job.record_id}:{requested_role}"
     if any(item.application_id == application_id and item.status == "已投递"
            for item in state.list_applications()):
         return {"status": "already_submitted"}
@@ -130,13 +269,22 @@ def run_generic(task: Any, contact: dict[str, Any],
             str(profile), headless=False, channel="chrome"
         )
         try:
-            page = browser.new_page()
-            page.goto(job.application_url, wait_until="domcontentloaded")
             trusted_host = urlparse(job.application_url).hostname
+            recent_form = _recent_form_visit(profile, trusted_host)
+            last_form_visit = recent_form[1] if recent_form else 0
+            page = next((candidate for candidate in reversed(browser.pages)
+                         if not candidate.is_closed()
+                         and urlparse(candidate.url).hostname == trusted_host
+                         and "/resume/applicationView" in urlparse(candidate.url).path), None)
+            if page is None:
+                page = browser.new_page()
+                page.goto(recent_form[0] if recent_form else job.application_url,
+                          wait_until="domcontentloaded")
             manual_upload = False
             manual_submit = False
             entry_opened = False
             role_confirmed = False
+            role = getattr(task, "opened_role", "") or requested_role
             while True:
                 task.check_cancelled()
                 page = _active_page(browser, page)
@@ -148,11 +296,47 @@ def run_generic(task: Any, contact: dict[str, Any],
                     task.pause(f"已跳转到 {parsed.hostname}；请确认这是该岗位的招聘网站，确认后点继续")
                     trusted_host = parsed.hostname
                     continue
-                if LOGIN_PATH.search(parsed.path) or page.locator("input[type=password]:visible").count():
-                    task.pause("请在招聘网站完成注册、登录和验证码，完成后点继续")
+                if (parsed.hostname == "careersite.tupu360.com"
+                        and "/resume/applicationView" in parsed.path
+                        and not page.locator("input:visible").count()):
+                    try:
+                        page.locator("input:visible").first.wait_for(state="visible", timeout=20000)
+                    except Exception:
+                        task.pause("网申页面尚未加载出表单，请确认页面显示后点继续")
                     continue
+                password_count = page.locator("input[type=password]:visible").count()
+                if LOGIN_PATH.search(parsed.path) or password_count:
+                    if _try_saved_login(page):
+                        if "/resume/applicationView" not in urlparse(page.url).path:
+                            page.goto(recent_form[0] if recent_form else job.application_url,
+                                      wait_until="domcontentloaded")
+                        continue
+                    recent_form = _recent_form_visit(profile, trusted_host)
+                    if recent_form and recent_form[1] > last_form_visit:
+                        last_form_visit = recent_form[1]
+                        page.goto(recent_form[0], wait_until="domcontentloaded")
+                        continue
+                    page.bring_to_front()
+                    task.pause("请在自动投递打开的 Chrome 窗口完成登录；当前任务页面仍显示登录表单，完成后点继续")
+                    continue
+                if _restore_tupu_draft(page):
+                    continue
+                opened_role = _opened_role(page)
+                if opened_role:
+                    role = opened_role
+                    role_confirmed = True
+                    if hasattr(task, "set_opened_role"):
+                        task.set_opened_role(role)
+                    if any(item.application_id.startswith(f"{job.record_id}:")
+                           and item.role == role and item.status == "已投递"
+                           for item in state.list_applications()):
+                        return {"status": "already_submitted"}
                 if manual_submit and _success(page):
                     break
+                if (parsed.hostname == "careersite.tupu360.com"
+                        and "/resume/applicationView" in parsed.path and not opened_role):
+                    task.pause("未能读取当前表单的“应聘职位”，请确认页面已加载后点继续")
+                    continue
                 if not role_confirmed and not _role_visible(page, role):
                     role_link = page.get_by_role("link", name=role, exact=True)
                     if _visible_one(role_link):
@@ -167,12 +351,14 @@ def run_generic(task: Any, contact: dict[str, Any],
                         entry.click()
                         entry_opened = True
                         continue
-                if not _select_role(page, role):
+                if not opened_role and not _select_role(page, role):
                     task.pause(f"请在表单中选择“{role}”岗位，完成后点继续")
                     continue
                 fill_known_fields(page, contact)
                 uploads = page.locator("input[type=file]")
                 if uploads.count() and not manual_upload:
+                    if _restore_tupu_draft(page):
+                        continue
                     task.pause("请在招聘网站手动上传所需文件，完成后点继续")
                     manual_upload = True
                     continue

@@ -3,7 +3,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -12,11 +12,45 @@ from openhaven.storage import JsonStateStore  # noqa: E402
 from openhaven.llm import ModelError, ScriptedLLM  # noqa: E402
 from openhaven.wechat_articles import (  # noqa: E402
     ArticleReadTaskManager, application_page_url, article_url, parse_application_flow,
-    recognize_image_text, web_fetch_application_page, web_fetch_article,
+    read_article, recognize_image_text, web_fetch_application_page, web_fetch_article,
 )
 
 
 class WechatArticleTests(unittest.TestCase):
+    def test_visible_application_reader_waits_for_login(self) -> None:
+        body = MagicMock()
+        body.inner_text.side_effect = ["请扫码登录", "招聘岗位：工程师。请填写报名表。"]
+        links = MagicMock()
+        links.evaluate_all.return_value = []
+        images = MagicMock()
+        images.evaluate_all.return_value = []
+        body.locator.side_effect = lambda selector: links if selector == "a[href]" else images
+        password = MagicMock()
+        password.count.return_value = 0
+        page = MagicMock()
+        page.url = "https://jobs.example/apply"
+        page.title.return_value = "岗位报名"
+        page.locator.side_effect = lambda selector: body if selector == "body" else password
+        browser = MagicMock()
+        browser.pages = [page]
+        browser.new_page.return_value = page
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        context = MagicMock()
+        context.__enter__.return_value = playwright
+        messages = []
+        task = type("Task", (), {
+            "url": page.url,
+            "check_cancelled": lambda self: None,
+            "pause": lambda self, message: messages.append(message),
+        })()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("playwright.sync_api.sync_playwright", return_value=context):
+            result = read_article(task, Path(directory) / "browser")
+        self.assertEqual(len(messages), 1)
+        self.assertIn("登录或验证", messages[0])
+        self.assertIn("填写报名表", result["content"])
+
     def test_webfetch_extracts_article_and_detects_verification_redirect(self) -> None:
         url = "https://mp.weixin.qq.com/s/example"
         html = (
@@ -227,6 +261,30 @@ class WechatArticleTests(unittest.TestCase):
             self.assertEqual(result["application_flow"]["parser"], "llm")
             self.assertEqual(result["application_flow"]["steps"][0]["text"], "按公告要求网上报名")
             self.assertEqual(len(llm.prompts), 1)
+
+    def test_reader_keeps_page_when_model_evidence_is_invalid(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            llm = ScriptedLLM([{
+                "method": "网上报名", "method_evidence": "不存在的原文",
+                "steps": [], "note": "",
+            }])
+            manager = ArticleReadTaskManager(
+                state, Path(directory) / "browser",
+                lambda task, profile: {
+                    "title": "招聘公告", "content": "请按公告报名", "links": [], "images": [],
+                },
+                llm,
+            )
+            task_id = manager.start("https://mp.weixin.qq.com/s/example")["task_id"]
+            for _ in range(100):
+                result = manager.get(task_id)
+                if result["status"] == "completed":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["content"], "请按公告报名")
+            self.assertEqual(result["application_flow"]["parser"], "failed")
 
     def test_image_only_article_uses_recognized_text_as_evidence(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

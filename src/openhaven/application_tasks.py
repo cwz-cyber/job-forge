@@ -20,6 +20,12 @@ HOSPITAL_HOST = "ynrszp.mvwchina.com"
 ACTIVE_STATUSES = {"queued", "running", "waiting_user"}
 
 
+def application_browser_profile(base: str | Path, record_id: str) -> Path:
+    return Path(f"{base}-applications") / hashlib.sha256(
+        record_id.encode("utf-8")
+    ).hexdigest()[:16]
+
+
 class TaskCancelled(Exception):
     pass
 
@@ -32,22 +38,30 @@ class ApplicationTask:
     status: str = "queued"
     message: str = "正在准备投递"
     current_step: str = "prepare"
+    opened_role: str = ""
+    flow_source_url: str = ""
+    flow_source_type: str = ""
+    application_flow: dict[str, Any] = field(default_factory=dict)
     contact_token: str = field(default="", repr=False)
     _on_change: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _resume: threading.Event = field(default_factory=threading.Event, repr=False)
     _cancelled: bool = field(default=False, repr=False)
 
-    def snapshot(self) -> dict[str, str]:
+    def snapshot(self) -> dict[str, Any]:
         with self._lock:
             return self._snapshot_locked()
 
-    def _snapshot_locked(self) -> dict[str, str]:
+    def _snapshot_locked(self) -> dict[str, Any]:
         return {
             "task_id": self.task_id,
             "record_id": self.job.record_id,
             "company": self.job.company,
             "role": self.role,
+            "opened_role": self.opened_role,
+            "flow_source_url": self.flow_source_url,
+            "flow_source_type": self.flow_source_type,
+            "application_flow": self.application_flow.copy(),
             "status": self.status,
             "current_step": self.current_step,
             "message": self.message,
@@ -76,6 +90,20 @@ class ApplicationTask:
         with self._lock:
             if self._cancelled:
                 raise TaskCancelled
+
+    def set_opened_role(self, role: str) -> None:
+        with self._lock:
+            if role != self.opened_role:
+                self.opened_role = role
+                self._save_locked()
+
+    def set_application_flow(self, source_url: str, source_type: str, flow: dict[str, Any]) -> None:
+        with self._lock:
+            if not self._cancelled:
+                self.flow_source_url = source_url
+                self.flow_source_type = source_type
+                self.application_flow = flow.copy()
+                self._save_locked()
 
     def pause(self, message: str) -> None:
         with self._lock:
@@ -127,12 +155,14 @@ class ApplicationTaskManager:
         runner: Callable[..., dict[str, str]] | None = None,
         job_loader: Callable[[str], Job] | None = None,
         site_loader: Callable[[str | None], SiteConfig | None] | None = None,
+        flow_parser: Callable[[ApplicationTask], dict[str, Any] | None] | None = None,
     ):
         self.state = state
         self.browser_profile = browser_profile
         self.runner = runner or run_application
         self.job_loader = job_loader
         self.site_loader = site_loader
+        self.flow_parser = flow_parser
         self._tasks: dict[str, ApplicationTask] = {}
         self._pending_recovery: dict[str, tuple[dict[str, str], SiteConfig | None]] = {}
         self._lock = threading.Lock()
@@ -194,7 +224,8 @@ class ApplicationTaskManager:
     @staticmethod
     def _public_snapshot(saved: dict[str, Any]) -> dict[str, str]:
         return {key: saved[key] for key in (
-            "task_id", "record_id", "company", "role", "status", "current_step", "message"
+            "task_id", "record_id", "company", "role", "opened_role", "flow_source_url", "flow_source_type",
+            "application_flow", "status", "current_step", "message"
         ) if key in saved}
 
     def _restore(self, saved: dict[str, Any]) -> dict[str, str]:
@@ -219,7 +250,11 @@ class ApplicationTaskManager:
         task = ApplicationTask(
             saved["task_id"], job, saved["role"], status="waiting_user",
             message="服务已重启。请先在招聘网站核对是否已提交；未提交再继续，已提交请标记为已投递。",
-            current_step="recovery_check", contact_token=token or self.state.encrypt_task_contact(contact),
+            current_step="recovery_check", opened_role=saved.get("opened_role", ""),
+            flow_source_url=saved.get("flow_source_url", ""),
+            flow_source_type=saved.get("flow_source_type", ""),
+            application_flow=saved.get("application_flow") or {},
+            contact_token=token or self.state.encrypt_task_contact(contact),
             _on_change=self.state.save_task,
         )
         with self._lock:
@@ -283,15 +318,31 @@ class ApplicationTaskManager:
         contact: dict[str, Any],
         site: SiteConfig | None,
     ) -> None:
-        task.update("running", "正在打开招聘网站")
+        task.update("running", "正在准备投递")
         try:
-            task.check_cancelled()
-            result = self.runner(
-                task, contact, site, self.state,
-                Path(f"{self.browser_profile}-applications") / hashlib.sha256(
-                    task.job.record_id.encode("utf-8")
-                ).hexdigest()[:16],
-            )
+            from .auto_apply_graph import build_auto_apply_graph
+
+            def parse_flow() -> dict[str, Any]:
+                if self.flow_parser is None:
+                    return {}
+                task.update("running", "正在解析招聘公告与投递流程")
+                parsed = self.flow_parser(task)
+                if not parsed:
+                    raise ValueError("未能解析投递流程，请核对公告和投递链接后重试")
+                task.set_application_flow(
+                    parsed["source_url"], parsed.get("source_type", ""), parsed["flow"]
+                )
+                task.check_cancelled()
+                return parsed
+
+            def apply() -> dict[str, str]:
+                task.update("running", "正在打开招聘网站")
+                return self.runner(
+                    task, contact, site, self.state,
+                    application_browser_profile(self.browser_profile, task.job.record_id),
+                )
+
+            result = build_auto_apply_graph(task.check_cancelled, parse_flow, apply).invoke({})["result"]
             status = result["status"]
             task.update(status, result.get("detail") or {
                 "submitted": "投递成功，已记录到本地台账",

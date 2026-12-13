@@ -6,7 +6,7 @@ from typing import Any
 FIELD_LIMITS = {
     "name": 100, "phone": 32, "email": 254, "id_number": 32,
     "gender": 16, "birth_month": 7, "ethnicity": 40,
-    "native_place": 100, "political_status": 40,
+    "native_place": 100, "exam_origin": 100, "political_status": 40,
     "highest_education": 40,
     "undergraduate_school": 150, "masters_school": 150, "doctorate_school": 150,
     "undergraduate_major": 150, "undergraduate_major_code": 32,

@@ -11,7 +11,7 @@ const error = ref('')
 const message = ref('')
 const candidateInfo = ref({
   name: '', phone: '', email: '', id_number: '', gender: '', birth_month: '',
-  ethnicity: '', native_place: '', political_status: '', highest_education: '',
+  ethnicity: '', native_place: '', exam_origin: '', political_status: '', highest_education: '',
   undergraduate_school: '', masters_school: '', doctorate_school: '',
   undergraduate_major: '', undergraduate_major_code: '',
   masters_major: '', masters_major_code: '',
@@ -117,6 +117,7 @@ async function save() {
           <label>出生年月<input v-model="candidateInfo.birth_month" type="month" /></label>
           <label>民族<input v-model="candidateInfo.ethnicity" maxlength="40" /></label>
           <label>籍贯<input v-model="candidateInfo.native_place" maxlength="100" placeholder="例如：浙江杭州" /></label>
+          <label>生源地（高考所在省市）<input v-model="candidateInfo.exam_origin" maxlength="100" placeholder="例如：山东省济南市" /></label>
           <label>政治面貌<select v-model="candidateInfo.political_status"><option value="">请选择</option><option>中共党员</option><option>中共预备党员</option><option>共青团员</option><option>群众</option><option>民主党派</option><option>无党派</option></select></label>
           <label>最高学历学位<select v-model="candidateInfo.highest_education"><option value="">请选择</option><option>本科</option><option>硕士研究生</option><option>博士研究生</option></select></label>
           <h3>高等学习教育经历</h3>

@@ -6,32 +6,36 @@ import os
 import re
 import tempfile
 import threading
-from dataclasses import replace
 from datetime import date
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from .application_tasks import ApplicationTaskManager, HOSPITAL_HOST
+from .application_tasks import (
+    ApplicationTask, ApplicationTaskManager, HOSPITAL_HOST, application_browser_profile,
+)
 from .candidate_info import normalize_contact_overrides
 from .job_apply import SiteConfig
 from .lark_jobs import DEFAULT_BASE_URL, LarkJobs
-from .llm import OpenAICompatibleClient
+from .llm import ModelError, OpenAICompatibleClient
 from .storage import ApplicationRecord, open_state_store
-from .wechat_articles import ArticleReadTaskManager, application_page_url, article_url
+from .wechat_articles import (
+    ArticleReadTaskManager, application_page_url, article_url,
+    browser_fetch_application_page, parse_application_flow, recognize_image_text,
+    read_article, web_fetch_application_page, web_fetch_article,
+)
 
 
 MAX_REQUEST_BYTES = 8 * 1024 * 1024
 
 
 def _target_url(job: Any) -> str | None:
-    for url in (job.application_url, job.announcement_url):
-        parsed = urlparse(url or "")
-        if parsed.scheme == "https" and parsed.hostname:
-            return url
-    return None
+    url = job.application_url
+    parsed = urlparse(url or "")
+    return url if parsed.scheme == "https" and parsed.hostname else None
 
 
 class JobWebService:
@@ -48,7 +52,7 @@ class JobWebService:
         self.browser_profile = browser_profile
         self.tasks = ApplicationTaskManager(
             self.state, browser_profile, job_loader=self._load_application_job,
-            site_loader=self._site_for,
+            site_loader=self._site_for, flow_parser=self._parse_job_flow,
         )
         self._model_lock = threading.Lock()
         self._model_endpoint = os.getenv("OPENHAVEN_LLM_ENDPOINT", "https://heyroute.net/v1/chat/completions")
@@ -72,6 +76,75 @@ class JobWebService:
             model=self._model_name, json_mode=False, temperature=None,
             timeout_seconds=180.0,
         )
+
+    def _parse_job_flow(self, task: ApplicationTask) -> dict[str, Any] | None:
+        llm = self._article_llm()
+        if llm is None:
+            raise ValueError("请先在设置中配置解析模型，再开始自动投递")
+        seen = set()
+        errors = []
+        for source_type, candidate in (
+            ("announcement", task.job.announcement_url),
+            ("application", task.job.application_url),
+        ):
+            try:
+                url = application_page_url(candidate)
+            except ValueError:
+                continue
+            if url in seen:
+                continue
+            seen.add(url)
+            label = "公告" if source_type == "announcement" else "投递页面"
+            task.check_cancelled()
+            if urlparse(url).hostname == "mp.weixin.qq.com":
+                page = web_fetch_article(url)
+            else:
+                page = web_fetch_application_page(url) or browser_fetch_application_page(url)
+            used_browser = False
+            while True:
+                if page is None:
+                    if used_browser:
+                        break
+                    task.update("running", f"{label}需要浏览器读取或验证，正在打开浏览器")
+                    reader = SimpleNamespace(
+                        url=url,
+                        check_cancelled=task.check_cancelled,
+                        pause=lambda message: task.pause(message.replace("继续读取", "继续自动投递")),
+                    )
+                    try:
+                        page = read_article(
+                            reader, application_browser_profile(self.browser_profile, task.job.record_id)
+                        )
+                    except Exception:
+                        task.check_cancelled()
+                        errors.append(f"{label}在浏览器中仍无法读取")
+                        break
+                    used_browser = True
+                image_text = ""
+                if page["images"]:
+                    image_texts, _ = recognize_image_text(
+                        page["images"], llm, task.task_id, task.check_cancelled,
+                    )
+                    image_text = "\n".join(
+                        f"图片 {item['index']}：\n{item['text']}" for item in image_texts
+                    )
+                try:
+                    flow = parse_application_flow(
+                        page["title"], page["content"], page["links"], page["images"],
+                        llm, task.task_id, image_text,
+                    )
+                except ModelError as exc:
+                    errors.append(f"{label}模型解析失败：{exc}")
+                    break
+                task.check_cancelled()
+                if flow["method"] == "待确认" and not flow["steps"]:
+                    if used_browser:
+                        errors.append(f"{label}仍未显示明确投递流程")
+                        break
+                    page = None
+                    continue
+                return {"source_url": url, "source_type": source_type, "flow": flow}
+        raise ValueError("未能解析投递流程：" + "；".join(errors or ["公告和投递页面均无可读内容"]))
 
     def get_model_settings(self) -> dict[str, Any]:
         with self._model_lock:
@@ -210,20 +283,21 @@ class JobWebService:
         if role not in (item.strip() for item in re.split(r"[,，、;；\n]+", job.roles)):
             raise ValueError("指定岗位不在飞书记录中")
         application_id = f"{job.record_id}:{role}"
+        opened_role = next((task.get("opened_role") for task in self.tasks.list_active()
+                            if task.get("record_id") == job.record_id and task.get("role") == role
+                            and task.get("opened_role")), None) or role
         if not any(item.application_id == application_id and item.status == "已投递"
                    for item in self.state.list_applications()):
             self.state.upsert_application(ApplicationRecord(
-                application_id=application_id, company=job.company, role=role,
+                application_id=application_id, company=job.company, role=opened_role,
                 jd_link=job.announcement_url, applied_at=date.today().isoformat(),
                 match_score=None, role_type="", status="已投递", notes="用户手动标记",
             ))
         self.tasks.confirm_submitted(job.record_id, role)
-        return {"record_id": job.record_id, "role": role, "status": "已投递"}
+        return {"record_id": job.record_id, "role": role, "opened_role": opened_role, "status": "已投递"}
 
     def _load_application_job(self, record_id: str):
-        job = LarkJobs(self.base_url).get_job(record_id)
-        target_url = _target_url(job)
-        return replace(job, application_url=target_url) if target_url != job.application_url else job
+        return LarkJobs(self.base_url).get_job(record_id)
 
     def apply(self, payload: dict[str, Any]) -> dict[str, str]:
         record_id = str(payload.get("record_id") or "")
@@ -233,13 +307,19 @@ class JobWebService:
             contact.update(normalize_contact_overrides(payload["contact"]))
         job = LarkJobs(self.base_url).get_job(record_id)
         target_url = _target_url(job)
-        if target_url and target_url != job.application_url:
-            job = replace(job, application_url=target_url)
-        site = self._site_for(job.application_url)
+        if not target_url:
+            raise ValueError("该岗位没有可用的 HTTPS 投递链接")
+        site = self._site_for(target_url)
         return self.tasks.start(job, role, contact, site)
 
     def get_task(self, task_id: str) -> dict[str, str]:
         return self.tasks.get(task_id)
+
+    def latest_application_task(self, record_id: str) -> dict[str, Any]:
+        if not record_id or len(record_id) > 256:
+            raise ValueError("岗位记录 ID 无效")
+        saved = self.state.latest_task_for_record(record_id)
+        return {"task": self.tasks._public_snapshot(saved) if saved else None}
 
     def list_active_tasks(self) -> dict[str, Any]:
         return {"tasks": self.tasks.list_active()}
@@ -259,7 +339,7 @@ class JobWebService:
     def read_article(self, url: str | None = None, record_id: str | None = None) -> dict[str, Any]:
         if record_id is not None:
             job = LarkJobs(self.base_url).get_job(record_id)
-            for candidate in (job.application_url, job.announcement_url):
+            for candidate in (job.announcement_url, job.application_url):
                 if candidate:
                     try:
                         url = application_page_url(candidate)
@@ -297,12 +377,15 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
             parsed = urlparse(self.path)
             task_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})", parsed.path)
             article_match = re.fullmatch(r"/api/articles/([0-9a-f]{32})", parsed.path)
-            if parsed.path not in {"/api/jobs", "/api/model-settings", "/api/candidate-info", "/api/applications/active"} and not task_match and not article_match:
+            if parsed.path not in {"/api/jobs", "/api/model-settings", "/api/candidate-info", "/api/applications/active", "/api/applications/latest"} and not task_match and not article_match:
                 self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
             try:
                 if task_match:
                     result = service.get_task(task_match.group(1))
+                elif parsed.path == "/api/applications/latest":
+                    query = parse_qs(parsed.query)
+                    result = service.latest_application_task(query.get("record_id", [""])[0])
                 elif parsed.path == "/api/applications/active":
                     result = service.list_active_tasks()
                 elif article_match:
