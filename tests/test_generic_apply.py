@@ -17,6 +17,73 @@ from openhaven.storage import JsonStateStore  # noqa: E402
 
 
 class GenericApplyTests(unittest.TestCase):
+    def test_broad_category_selects_grounded_role_before_form(self) -> None:
+        class StopAfterClick(Exception):
+            pass
+
+        class Empty:
+            def count(self):
+                return 0
+
+        class Page:
+            url = "https://jobs.example/apply"
+
+            def is_closed(self):
+                return False
+
+            def locator(self, selector):
+                return Empty()
+
+            def goto(self, url, **kwargs):
+                self.url = url
+
+        class Browser:
+            def __init__(self):
+                self.pages = [Page()]
+
+            def new_page(self):
+                return self.pages[0]
+
+            def close(self):
+                pass
+
+        class Context:
+            def __enter__(self):
+                return types.SimpleNamespace(chromium=types.SimpleNamespace(
+                    launch_persistent_context=lambda *args, **kwargs: Browser()))
+
+            def __exit__(self, *args):
+                pass
+
+        clicked = []
+        checks = []
+        candidate = {"title": "软件研发工程师", "context": "负责智能体平台开发",
+                     "locator": types.SimpleNamespace(click=lambda: clicked.append(True))}
+        fake = types.ModuleType("playwright.sync_api")
+        fake.sync_playwright = Context
+        job = Job("rec1", "示例公司", "计算机软件类", "https://jobs.example/apply", None, "", "", (), ())
+
+        def check():
+            checks.append(True)
+            if len(checks) > 1:
+                raise StopAfterClick
+
+        task = types.SimpleNamespace(
+            job=job, role="计算机软件类", opened_role="", check_cancelled=check,
+            set_step=lambda *_: None, add_event=lambda *_: None,
+            rank_roles=lambda candidates: {"index": 0, "title": "软件研发工程师",
+                                           "reason": "方向相符", "job_evidence": "智能体平台开发",
+                                           "profile_evidence": "智能体平台开发"},
+        )
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+            sys.modules, {"playwright": types.ModuleType("playwright"), "playwright.sync_api": fake}
+        ), patch("openhaven.generic_apply._opened_role", return_value=""), patch(
+            "openhaven.generic_apply.visible_role_candidates", return_value=[candidate]
+        ):
+            with self.assertRaises(StopAfterClick):
+                run_generic(task, {}, JsonStateStore(Path(folder) / "state.json"), Path(folder) / "browser")
+        self.assertEqual(clicked, [True])
+
     def test_confirms_tupu_saved_draft_prompt(self) -> None:
         class Page:
             url = "https://careersite.tupu360.com/iscas/resume/applicationView"

@@ -10,6 +10,8 @@ from typing import Any
 from urllib.parse import urlparse
 
 from .form_autofill import fill_known_fields
+from .llm import ModelError
+from .role_selection import click_role_candidate, read_role_details, visible_role_candidates
 from .storage import ApplicationRecord, JsonStateStore
 
 
@@ -251,6 +253,10 @@ def _missing_required(page: Any) -> list[str]:
 
 def run_generic(task: Any, contact: dict[str, Any],
                 state: JsonStateStore, browser_profile: str | Path) -> dict[str, str]:
+    def report(step: str, message: str) -> None:
+        if hasattr(task, "set_step"):
+            task.set_step(step, message)
+
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -280,10 +286,12 @@ def run_generic(task: Any, contact: dict[str, Any],
                 page = browser.new_page()
                 page.goto(recent_form[0] if recent_form else job.application_url,
                           wait_until="domcontentloaded")
+            report("open_site", "已打开招聘网站，正在检查页面")
             manual_upload = False
             manual_submit = False
             entry_opened = False
             role_confirmed = False
+            recommendation_attempted = False
             role = getattr(task, "opened_role", "") or requested_role
             while True:
                 task.check_cancelled()
@@ -306,6 +314,7 @@ def run_generic(task: Any, contact: dict[str, Any],
                     continue
                 password_count = page.locator("input[type=password]:visible").count()
                 if LOGIN_PATH.search(parsed.path) or password_count:
+                    report("login", "正在检查招聘网站登录状态")
                     if _try_saved_login(page):
                         if "/resume/applicationView" not in urlparse(page.url).path:
                             page.goto(recent_form[0] if recent_form else job.application_url,
@@ -325,6 +334,7 @@ def run_generic(task: Any, contact: dict[str, Any],
                 if opened_role:
                     role = opened_role
                     role_confirmed = True
+                    report("select_role", f"已确认页面岗位：{role}")
                     if hasattr(task, "set_opened_role"):
                         task.set_opened_role(role)
                     if any(item.application_id.startswith(f"{job.record_id}:")
@@ -333,6 +343,50 @@ def run_generic(task: Any, contact: dict[str, Any],
                         return {"status": "already_submitted"}
                 if manual_submit and _success(page):
                     break
+                if (requested_role.endswith("类") and not opened_role
+                        and not recommendation_attempted):
+                    report("rank_roles", "正在比较招聘网站上的具体岗位与职业规划")
+                    candidates = visible_role_candidates(page, requested_role)
+                    if not candidates:
+                        task.pause("当前页面没有可识别的具体岗位。请打开岗位列表，确认已显示在招职位后点继续")
+                        continue
+                    task.add_event("agent", "已读取在招岗位", f"当前网站共识别 {len(candidates)} 个具体岗位")
+                    try:
+                        candidates = read_role_details(
+                            page, candidates,
+                            report=lambda index, total, title: report(
+                                "read_role_details", f"正在读取岗位详情（{index}/{total}）：{title}"
+                            ),
+                            check_cancelled=task.check_cancelled,
+                        )
+                    except Exception as exc:
+                        task.check_cancelled()
+                        task.pause(f"岗位详情读取中断：{str(exc).splitlines()[0][:160]}；请确认招聘页面可打开后点继续")
+                        continue
+                    details_read = sum(bool(item.get("detail_url")) for item in candidates)
+                    if candidates[0].get("page_number") and details_read != len(candidates):
+                        missing_titles = "、".join(item["title"] for item in candidates
+                                              if not item.get("detail_url"))
+                        task.pause(f"还有 {len(candidates) - details_read} 个岗位详情未读到职责或专业要求：{missing_titles[:120]}。请确认详情页可打开后点继续")
+                        continue
+                    if details_read:
+                        task.add_event("agent", "已读取岗位详情", f"已读取 {details_read}/{len(candidates)} 个岗位的职责与专业要求")
+                    try:
+                        choice = task.rank_roles([
+                            {"title": item["title"], "context": item["context"]}
+                            for item in candidates
+                        ])
+                    except (ValueError, ModelError) as exc:
+                        task.pause(f"自动选择岗位暂未完成：{exc}；处理后点继续")
+                        continue
+                    selected = candidates[choice["index"]]
+                    task.add_event("agent", "已选择具体岗位",
+                                   f"{choice['title']}：{choice['reason']}。岗位依据：{choice['job_evidence']}；个人资料依据：{choice['profile_evidence']}")
+                    report("select_role", f"正在打开推荐岗位：{choice['title']}")
+                    click_role_candidate(page, selected)
+                    role = choice["title"]
+                    recommendation_attempted = True
+                    continue
                 if (parsed.hostname == "careersite.tupu360.com"
                         and "/resume/applicationView" in parsed.path and not opened_role):
                     task.pause("未能读取当前表单的“应聘职位”，请确认页面已加载后点继续")
@@ -340,6 +394,7 @@ def run_generic(task: Any, contact: dict[str, Any],
                 if not role_confirmed and not _role_visible(page, role):
                     role_link = page.get_by_role("link", name=role, exact=True)
                     if _visible_one(role_link):
+                        report("select_role", f"正在打开“{role}”岗位")
                         role_link.click()
                         continue
                     task.pause(f"请进入“{role}”的投递页面并确认岗位，完成后点继续")
@@ -348,12 +403,14 @@ def run_generic(task: Any, contact: dict[str, Any],
                 if not entry_opened and not page.locator("input:not([type=hidden]):not([type=file]),textarea,select").count():
                     entry = _entry(page)
                     if entry is not None:
+                        report("open_form", "正在打开投递表单")
                         entry.click()
                         entry_opened = True
                         continue
                 if not opened_role and not _select_role(page, role):
                     task.pause(f"请在表单中选择“{role}”岗位，完成后点继续")
                     continue
+                report("fill_form", "正在识别并填写资料字段")
                 fill_known_fields(page, contact)
                 uploads = page.locator("input[type=file]")
                 if uploads.count() and not manual_upload:
@@ -372,6 +429,7 @@ def run_generic(task: Any, contact: dict[str, Any],
                     manual_submit = True
                     continue
                 task.check_cancelled()
+                report("submit", "正在点击招聘网站的投递按钮并核对结果")
                 submit.click()
                 page = _active_page(browser, page)
                 try:

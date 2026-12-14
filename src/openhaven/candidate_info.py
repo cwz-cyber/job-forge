@@ -13,6 +13,7 @@ FIELD_LIMITS = {
     "masters_major": 150, "masters_major_code": 32,
     "doctorate_major": 150, "doctorate_major_code": 32,
     "highest_education_period": 40,
+    "career_plan_filename": 180, "career_plan_text": 20000,
 }
 
 
@@ -24,7 +25,8 @@ def normalize_candidate_info(value: Any) -> dict[str, str]:
     result = {}
     for field, limit in FIELD_LIMITS.items():
         item = value.get(field, "")
-        if not isinstance(item, str) or len(item.strip()) > limit or any(char in item for char in "\r\n\x00"):
+        forbidden = "\x00" if field == "career_plan_text" else "\r\n\x00"
+        if not isinstance(item, str) or len(item.strip()) > limit or any(char in item for char in forbidden):
             raise ValueError(f"{field} 格式错误")
         result[field] = item.strip()
     return result

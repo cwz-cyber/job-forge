@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from .prompts import PromptPackage
 
@@ -44,6 +44,7 @@ class OpenAICompatibleClient:
     timeout_seconds: float = 60.0
     json_mode: bool = True
     temperature: float | None = 0.2
+    on_event: Callable[[str, str, str], None] | None = None
 
     def complete_json(
         self, prompt: PromptPackage, trace_metadata: dict[str, str] | None = None,
@@ -88,16 +89,29 @@ class OpenAICompatibleClient:
             },
             method="POST",
         )
+        if self.on_event:
+            visible_messages = [
+                f"系统提示词：\n{prompt.system}",
+                f"用户提示词：\n{prompt.user}\n\n输出 JSON Schema：\n{json.dumps(prompt.schema_hint, ensure_ascii=False)}",
+            ]
+            if image_urls:
+                visible_messages.append(f"附带 {len(image_urls)} 张图片（图片内容不以文本显示）")
+            self.on_event("model_request", f"发送提示词 · {trace_name}", "\n\n".join(visible_messages))
         with observation as generation:
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                     raw = json.loads(response.read().decode("utf-8"))
             except (OSError, TimeoutError, json.JSONDecodeError) as exc:
+                if self.on_event:
+                    self.on_event("model_error", "模型请求失败", str(exc))
                 raise ModelError(f"模型请求失败：{exc}") from exc
 
             try:
                 message = raw["choices"][0]["message"]
                 content = message["content"]
+                if self.on_event:
+                    self.on_event("model_response", f"模型回复 · {trace_name}",
+                                  content if isinstance(content, str) else json.dumps(content, ensure_ascii=False))
                 if generation is not None:
                     update = {"output": message, "model": raw.get("model") or self.model}
                     usage = raw.get("usage")

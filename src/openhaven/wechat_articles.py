@@ -573,8 +573,13 @@ def read_article(task: ArticleReadTask, browser_profile: str | Path) -> dict[str
         )
         try:
             page = browser.new_page()
-            page.goto(task.url, wait_until="domcontentloaded", timeout=30000)
             is_wechat = urlparse(task.url).hostname == "mp.weixin.qq.com"
+            try:
+                page.goto(task.url, wait_until="domcontentloaded", timeout=30000)
+            except PlaywrightTimeoutError:
+                if not is_wechat:
+                    raise
+                task.pause("公众号页面加载超时；请在已打开的浏览器完成验证并打开公告正文，然后点“继续读取”")
             for _ in range(10):
                 task.check_cancelled()
                 page = browser.pages[-1]

@@ -15,6 +15,21 @@ from openhaven.storage import ApplicationRecord, JsonStateStore  # noqa: E402
 
 
 class ApplicationTaskTests(unittest.TestCase):
+    def test_task_events_are_returned_and_persisted(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            manager = ApplicationTaskManager(state, Path(directory) / "browser")
+            job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                      None, "", "", (), ())
+            from openhaven.application_tasks import ApplicationTask
+            task = ApplicationTask("task-1", job, "工程师", _on_change=state.save_task)
+            task.set_step("fill_form", "正在填写资料")
+            task.add_event("model_request", "发送提示词", "系统提示词")
+            self.assertEqual(manager.get("task-1")["current_step"], "recovery_check")
+            self.assertEqual([item["kind"] for item in manager.get("task-1")["events"][:2]],
+                             ["agent", "model_request"])
+            self.assertEqual(state.load_task("task-1")["events"][1]["content"], "系统提示词")
+
     def test_flow_is_parsed_before_application_runs(self) -> None:
         calls = []
 
@@ -46,6 +61,74 @@ class ApplicationTaskTests(unittest.TestCase):
             self.assertEqual(manager.get(task_id)["flow_source_url"], job.announcement_url)
             self.assertEqual(manager.get(task_id)["flow_source_type"], "announcement")
 
+    def test_restart_reuses_saved_flow_without_reading_page(self) -> None:
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                      "https://jobs.example/notice", "", "", (), ())
+            state.save_task({
+                "task_id": "a" * 32, "record_id": job.record_id, "company": job.company,
+                "role": "工程师", "status": "waiting_user", "current_step": "user_action",
+                "message": "请确认岗位", "job": job.to_dict(),
+                "contact_token": state.encrypt_task_contact({}),
+                "flow_source_url": job.announcement_url, "flow_source_type": "announcement",
+                "application_flow": {"method": "网上报名", "steps": [], "note": ""},
+                "flow_context": {"links": [{"text": "入口", "url": job.application_url}]},
+            })
+            manager = ApplicationTaskManager(
+                state, Path(directory) / "browser",
+                runner=lambda *_: calls.append("apply") or {"status": "unverified"},
+                flow_parser=lambda _: calls.append("parse") or {},
+            )
+            self.assertEqual(manager.get("a" * 32)["current_step"], "recovery_check")
+            manager.resume("a" * 32)
+            for _ in range(100):
+                if manager.get("a" * 32)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(calls, ["apply"])
+            self.assertTrue(any(event["title"] == "沿用已解析投递流程"
+                                for event in manager.get("a" * 32)["events"]))
+
+    def test_new_task_reuses_flow_only_when_source_url_matches(self) -> None:
+        calls = []
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            state.save_task({
+                "task_id": "b" * 32, "record_id": "rec123", "company": "示例公司",
+                "role": "工程师", "status": "failed", "current_step": "finished", "message": "失败",
+                "flow_source_url": "https://jobs.example/notice", "flow_source_type": "announcement",
+                "application_flow": {"method": "网上报名", "steps": [], "note": ""},
+            })
+
+            def parser(task):
+                calls.append("parse")
+                return {"source_url": task.job.announcement_url, "source_type": "announcement",
+                        "flow": {"method": "网上报名", "steps": [], "note": ""}}
+
+            manager = ApplicationTaskManager(
+                state, Path(directory) / "browser",
+                runner=lambda *_: calls.append("apply") or {"status": "unverified"},
+                flow_parser=parser,
+            )
+            matching = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                           "https://jobs.example/notice", "", "", (), ())
+            first_id = manager.start(matching, "工程师", {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(first_id)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(calls, ["apply"])
+            changed = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
+                          "https://jobs.example/new-notice", "", "", (), ())
+            second_id = manager.start(changed, "工程师", {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(second_id)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(calls, ["apply", "parse", "apply"])
+
     def test_flow_verification_pauses_before_application(self) -> None:
         opened = threading.Event()
 
@@ -71,6 +154,9 @@ class ApplicationTaskTests(unittest.TestCase):
                     break
                 time.sleep(0.01)
             self.assertEqual(manager.get(task_id)["status"], "waiting_user")
+            events = manager.get(task_id)["events"]
+            self.assertEqual(events[0]["kind"], "user_action")
+            self.assertEqual(events[-1]["kind"], "agent")
             self.assertFalse(opened.is_set())
             manager.resume(task_id)
             self.assertTrue(opened.wait(2))
@@ -79,6 +165,21 @@ class ApplicationTaskTests(unittest.TestCase):
                     break
                 time.sleep(0.01)
             self.assertEqual(manager.get(task_id)["status"], "unverified")
+            self.assertIn("user_action", [event["kind"] for event in manager.get(task_id)["events"]])
+
+    def test_mark_submitted_updates_saved_waiting_task(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            state.save_task({
+                "task_id": "a" * 32, "record_id": "rec123", "company": "示例公司",
+                "role": "工程师", "status": "waiting_user",
+                "current_step": "recovery_check", "message": "待核对",
+            })
+            manager = ApplicationTaskManager(state, Path(directory) / "browser")
+            manager.confirm_submitted("rec123", "工程师")
+            saved = state.load_task("a" * 32)
+            self.assertEqual(saved["status"], "submitted")
+            self.assertEqual(saved["events"][-1]["kind"], "user_action")
 
     def test_accepts_role_from_dunhao_separated_list(self) -> None:
         finished = threading.Event()

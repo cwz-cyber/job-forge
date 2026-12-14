@@ -12,11 +12,13 @@ import {
   Search,
 } from '@element-plus/icons-vue'
 import JobApply from './JobApply.vue'
+import PendingTasks from './PendingTasks.vue'
 import Settings from './Settings.vue'
 
 const isJobsPage = window.location.pathname.startsWith('/jobs')
 const isSettingsPage = window.location.pathname.startsWith('/settings')
-const isWorkspacePage = isJobsPage || isSettingsPage
+const isPendingPage = window.location.pathname.startsWith('/pending')
+const isWorkspacePage = isJobsPage || isSettingsPage || isPendingPage
 
 const workflows = [
   {
@@ -93,6 +95,7 @@ const steps = [
 
     <main id="top" :class="{ 'workspace-main': isWorkspacePage }">
       <JobApply v-if="isJobsPage" />
+      <PendingTasks v-else-if="isPendingPage" />
       <Settings v-else-if="isSettingsPage" />
       <template v-else>
       <section class="hero-section">

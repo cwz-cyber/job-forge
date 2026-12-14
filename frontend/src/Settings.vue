@@ -1,6 +1,6 @@
 <script setup>
 import { onMounted, ref } from 'vue'
-import { House, List, Setting } from '@element-plus/icons-vue'
+import { Bell, House, List, Setting } from '@element-plus/icons-vue'
 
 const endpoint = ref('')
 const model = ref('')
@@ -20,6 +20,18 @@ const candidateInfo = ref({
 const profileSaving = ref(false)
 const profileError = ref('')
 const profileMessage = ref('')
+const careerPlan = ref({ filename: '', preview: '', characters: 0 })
+const careerPlanBusy = ref(false)
+
+function setProfile(data) {
+  const { career_plan_filename, career_plan_text, ...basic } = data
+  candidateInfo.value = { ...candidateInfo.value, ...basic }
+  careerPlan.value = {
+    filename: career_plan_filename || '',
+    preview: (career_plan_text || '').slice(0, 300),
+    characters: (career_plan_text || '').length,
+  }
+}
 
 onMounted(async () => {
   try {
@@ -36,7 +48,7 @@ onMounted(async () => {
     const response = await fetch('/api/candidate-info')
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '用户信息读取失败')
-    candidateInfo.value = { ...candidateInfo.value, ...data }
+    setProfile(data)
   } catch (cause) {
     profileError.value = cause.message || '用户信息读取失败'
   }
@@ -54,12 +66,53 @@ async function saveProfile() {
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '用户信息保存失败')
-    candidateInfo.value = data
+    setProfile(data)
     profileMessage.value = '已保存，自动投递时会使用这些信息。'
   } catch (cause) {
     profileError.value = cause.message || '用户信息保存失败'
   } finally {
     profileSaving.value = false
+  }
+}
+
+async function uploadCareerPlan(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  profileError.value = ''
+  profileMessage.value = ''
+  careerPlanBusy.value = true
+  try {
+    const response = await fetch('/api/candidate-info/career-plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(file.name) },
+      body: file,
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || '职业规划上传失败')
+    careerPlan.value = data
+    profileMessage.value = '职业规划已保存，后续选择具体岗位时会使用。'
+  } catch (cause) {
+    profileError.value = cause.message || '职业规划上传失败'
+  } finally {
+    careerPlanBusy.value = false
+    event.target.value = ''
+  }
+}
+
+async function removeCareerPlan() {
+  profileError.value = ''
+  profileMessage.value = ''
+  careerPlanBusy.value = true
+  try {
+    const response = await fetch('/api/candidate-info/career-plan', { method: 'DELETE' })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || '删除失败')
+    careerPlan.value = { filename: '', preview: '', characters: 0 }
+    profileMessage.value = '职业规划已删除。'
+  } catch (cause) {
+    profileError.value = cause.message || '删除失败'
+  } finally {
+    careerPlanBusy.value = false
   }
 }
 
@@ -99,6 +152,7 @@ async function save() {
       <nav class="jobs-side-nav" aria-label="页面导航">
         <a href="/"><el-icon><House /></el-icon><span>首页</span></a>
         <a href="/jobs/"><el-icon><List /></el-icon><span>岗位投递</span></a>
+        <a href="/pending/"><el-icon><Bell /></el-icon><span>待用户操作</span></a>
         <a href="/settings/" class="active" aria-current="page"><el-icon><Setting /></el-icon><span>设置</span></a>
       </nav>
     </aside>
@@ -134,6 +188,14 @@ async function save() {
           <label>最高学历起止时间<input v-model="candidateInfo.highest_education_period" maxlength="40" placeholder="例如：2022.09–2025.06" /></label>
           <el-button type="primary" native-type="submit" :loading="profileSaving">保存用户信息</el-button>
         </form>
+        <div class="settings-form career-plan-profile">
+          <h3>职业规划文件</h3>
+          <p class="settings-hint">用于从招聘网站的具体岗位中选择更合适的一项。支持 TXT、MD、DOCX、PDF，文件中的文字会加密保存。</p>
+          <input type="file" accept=".txt,.md,.docx,.pdf" :disabled="careerPlanBusy" aria-label="上传职业规划文件" @change="uploadCareerPlan" />
+          <p v-if="careerPlan.filename">已导入：{{ careerPlan.filename }}（{{ careerPlan.characters }} 字）</p>
+          <p v-if="careerPlan.preview" class="settings-hint">内容预览：{{ careerPlan.preview }}</p>
+          <el-button v-if="careerPlan.filename" :disabled="careerPlanBusy" @click="removeCareerPlan">删除职业规划</el-button>
+        </div>
         <p class="settings-hint">资料绑定当前本机系统账号并加密存储；加密密钥和本机用户标识请妥善备份。</p>
         <p v-if="profileMessage" class="apply-result success" role="status">{{ profileMessage }}</p>
         <p v-if="profileError" class="jobs-error" role="alert">{{ profileError }}</p>

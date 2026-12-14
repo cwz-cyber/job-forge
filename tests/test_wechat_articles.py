@@ -17,6 +17,41 @@ from openhaven.wechat_articles import (  # noqa: E402
 
 
 class WechatArticleTests(unittest.TestCase):
+    def test_wechat_navigation_timeout_waits_for_verification(self) -> None:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        article = MagicMock()
+        article.count.return_value = 1
+        article.is_visible.return_value = True
+        article.inner_text.return_value = "招聘公告正文"
+        article.locator.return_value.evaluate_all.return_value = []
+        title = MagicMock()
+        title.count.return_value = 0
+        page = MagicMock()
+        page.url = "https://mp.weixin.qq.com/s/example"
+        page.goto.side_effect = PlaywrightTimeoutError("页面加载超时")
+        page.locator.side_effect = lambda selector: article if selector == "#js_content" else title
+        page.title.return_value = "招聘公告"
+        browser = MagicMock()
+        browser.pages = [page]
+        browser.new_page.return_value = page
+        playwright = MagicMock()
+        playwright.chromium.launch_persistent_context.return_value = browser
+        context = MagicMock()
+        context.__enter__.return_value = playwright
+        messages = []
+        task = type("Task", (), {
+            "url": page.url,
+            "check_cancelled": lambda self: None,
+            "pause": lambda self, message: messages.append(message),
+        })()
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("playwright.sync_api.sync_playwright", return_value=context):
+            result = read_article(task, Path(directory) / "browser")
+        self.assertEqual(result["content"], "招聘公告正文")
+        self.assertEqual(len(messages), 1)
+        self.assertIn("完成验证", messages[0])
+
     def test_visible_application_reader_waits_for_login(self) -> None:
         body = MagicMock()
         body.inner_text.side_effect = ["请扫码登录", "招聘岗位：工程师。请填写报名表。"]

@@ -1,12 +1,14 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ArrowRight, Collection, DataAnalysis, House, List, Setting } from '@element-plus/icons-vue'
+import { ArrowRight, Bell, Collection, DataAnalysis, House, List, Setting } from '@element-plus/icons-vue'
 
 const jobs = ref([])
-const keyword = ref('')
+const pageParams = new URLSearchParams(window.location.search)
+const linkedRecordId = pageParams.get('record_id')
+const keyword = ref(pageParams.get('keyword') || '')
 const roleKeyword = ref('')
-const majorKeyword = ref('计算机')
-const statusFilter = ref('not_submitted')
+const majorKeyword = ref(linkedRecordId ? '' : '计算机')
+const statusFilter = ref(linkedRecordId ? 'all' : 'not_submitted')
 const hasMore = ref(false)
 const loading = ref(false)
 const loadingError = ref('')
@@ -15,7 +17,9 @@ const selectedRole = ref('')
 const candidateInfo = ref({ name: '', email: '', phone: '' })
 const extraContact = ref({})
 const applying = ref(false)
-const markingSubmitted = ref(false)
+const taskActionBusy = ref(false)
+const taskActionError = ref('')
+const documentUrl = ref('')
 const result = ref(null)
 const tasks = ref({})
 const latestFlowTask = ref(null)
@@ -24,6 +28,7 @@ const trackedTaskIds = new Set()
 
 const roles = computed(() => selectedJob.value?.roles.split(/[,，、;；\n]+/).map((item) => item.trim()).filter(Boolean) || [])
 const displayedJobs = computed(() => jobs.value.filter((job) => statusFilter.value === 'all' || (statusFilter.value === 'submitted' ? job.application_status !== 'not_submitted' : job.application_status === 'not_submitted')))
+const cardTitle = computed(() => selectedRole.value || (roles.value.length === 1 ? roles.value[0] : roles.value.length ? `招聘岗位（${roles.value.length}类）` : '招聘岗位'))
 const applicationStatusLabels = { not_submitted: '未投递', partial: '部分已投递', submitted: '已投递' }
 const selectedRoleApplied = computed(() => selectedJob.value?.applied_roles?.includes(selectedRole.value) || false)
 const activeTask = (value) => ['queued', 'running', 'waiting_user'].includes(value?.status)
@@ -31,6 +36,39 @@ const task = computed(() => selectedJob.value
   ? tasks.value[selectedJob.value.record_id] || null
   : Object.values(tasks.value).find(activeTask) || null)
 const flowTask = computed(() => task.value || latestFlowTask.value)
+const taskEvents = computed(() => {
+  if (!flowTask.value) return []
+  return flowTask.value.events?.length ? flowTask.value.events : [{
+    kind: 'agent',
+    title: '当前状态', content: flowTask.value.message,
+  }]
+})
+const stepLabels = {
+  prepare: '准备投递', parse_flow: '解析投递流程', read_announcement: '读取公告',
+  model_parse: '模型解析', open_site: '打开招聘网站', login: '检查登录',
+  select_role: '确认岗位', open_form: '打开表单', fill_form: '填写资料',
+  document_link: '等待登记表链接', download_document: '下载登记表',
+  rank_roles: '匹配具体岗位', read_role_details: '读取岗位职责',
+  submit: '提交并核对', user_action: '等待用户操作', continue: '继续投递',
+  recovery_check: '重启后核对', finished: '任务结束',
+}
+const eventLabels = {
+  agent: '系统', model_request: '系统发送给模型',
+  model_response: '模型回复', model_error: '系统错误',
+}
+const legacyUserActions = new Set(['用户已确认继续', '取消任务', '开始自动投递', '已提交，记录结果'])
+function isUserEvent(event) {
+  return event.kind === 'user_action' || (event.kind === 'user' && legacyUserActions.has(event.title))
+}
+function isPromptEvent(event) {
+  return !isUserEvent(event) && (event.kind === 'user' || ['等待用户操作', '服务重启后待核对'].includes(event.title))
+}
+function eventLabel(event) {
+  return isUserEvent(event) ? '我' : eventLabels[event.kind] || '系统'
+}
+function eventTime(value) {
+  return value ? new Date(value).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : ''
+}
 const taskBusy = computed(() => activeTask(task.value))
 const labels = { name: '姓名', email: '邮箱', phone: '手机号' }
 const profileFields = new Set([
@@ -42,12 +80,6 @@ const profileFields = new Set([
 ])
 const extraFields = computed(() => (selectedJob.value?.required_fields || []).filter((field) => !profileFields.has(field)))
 const missingInfo = computed(() => (selectedJob.value?.required_fields || []).filter((field) => profileFields.has(field) && !candidateInfo.value[field]))
-const taskLabels = {
-  queued: '准备中', running: '自动投递中', waiting_user: '待用户操作',
-  submitted: '投递成功', already_submitted: '已投递', unverified: '待核实',
-  failed: '投递失败', cancelled: '已取消',
-}
-
 function setTask(value) {
   const previous = tasks.value[value.record_id]
   if (previous?.task_id === value.task_id && !activeTask(previous) && activeTask(value)) return
@@ -102,7 +134,9 @@ async function pollTask(taskId) {
 
 async function taskAction(action) {
   const taskId = task.value?.task_id
-  if (!taskId) return
+  if (!taskId || taskActionBusy.value) return
+  taskActionBusy.value = true
+  taskActionError.value = ''
   try {
     const response = await fetch(`/api/applications/${taskId}/${action}`, { method: 'POST' })
     const data = await response.json()
@@ -111,7 +145,54 @@ async function taskAction(action) {
     clearTimeout(pollTimers.get(taskId))
     if (trackedTaskIds.has(taskId)) scheduleTaskPoll(taskId, 300)
   } catch (error) {
-    result.value = { type: 'error', text: error.message || '操作失败' }
+    taskActionError.value = error.message || '操作失败'
+  } finally {
+    taskActionBusy.value = false
+  }
+}
+
+async function provideDocumentUrl() {
+  const taskId = task.value?.task_id
+  if (!taskId || taskActionBusy.value) return
+  taskActionBusy.value = true
+  taskActionError.value = ''
+  try {
+    const response = await fetch(`/api/applications/${taskId}/document-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: documentUrl.value.trim() }),
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || '链接提交失败')
+    documentUrl.value = ''
+    setTask(data)
+    scheduleTaskPoll(taskId, 300)
+  } catch (error) {
+    taskActionError.value = error.message || '链接提交失败'
+  } finally {
+    taskActionBusy.value = false
+  }
+}
+
+async function confirmRecoveredApplication() {
+  const currentTask = task.value
+  if (!currentTask || taskActionBusy.value) return
+  taskActionBusy.value = true
+  taskActionError.value = ''
+  try {
+    const response = await fetch('/api/applications/mark-submitted', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ record_id: currentTask.record_id, role: currentTask.role }),
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || '状态保存失败')
+    addAppliedRole(data.record_id, data.role)
+    await pollTask(currentTask.task_id)
+  } catch (error) {
+    taskActionError.value = error.message || '状态保存失败'
+  } finally {
+    taskActionBusy.value = false
   }
 }
 
@@ -134,6 +215,10 @@ async function loadJobs(preserveSelection = false) {
     if (!response.ok) throw new Error(data.error || '岗位读取失败')
     jobs.value = data.jobs
     if (previousJob) selectedJob.value = data.jobs.find((job) => job.record_id === previousJob.record_id) || previousJob
+    else if (linkedRecordId) {
+      const linkedJob = data.jobs.find((job) => job.record_id === linkedRecordId)
+      if (linkedJob) selectJob(linkedJob)
+    }
     hasMore.value = data.has_more
   } catch (error) {
     jobs.value = []
@@ -148,34 +233,13 @@ function selectJob(job) {
   selectedRole.value = tasks.value[job.record_id]?.role || ''
   extraContact.value = {}
   result.value = null
+  taskActionError.value = ''
   latestFlowTask.value = null
   fetch(`/api/applications/latest?record_id=${encodeURIComponent(job.record_id)}`)
     .then((response) => response.json())
     .then((data) => {
       if (selectedJob.value?.record_id === job.record_id && !data.error) latestFlowTask.value = data.task
     }).catch(() => {})
-}
-
-async function confirmRecoveredApplication() {
-  const currentTask = task.value
-  if (!currentTask) return
-  markingSubmitted.value = true
-  result.value = null
-  try {
-    const response = await fetch('/api/applications/mark-submitted', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ record_id: currentTask.record_id, role: currentTask.role }),
-    })
-    const data = await response.json()
-    if (!response.ok) throw new Error(data.error || '状态保存失败')
-    addAppliedRole(data.record_id, data.role)
-    await pollTask(currentTask.task_id)
-  } catch (error) {
-    result.value = { type: 'error', text: error.message || '状态保存失败' }
-  } finally {
-    markingSubmitted.value = false
-  }
 }
 
 async function submitApplication() {
@@ -246,6 +310,7 @@ onUnmounted(() => { for (const timer of pollTimers.values()) clearTimeout(timer)
       <nav class="jobs-side-nav" aria-label="页面导航">
         <a href="/"><el-icon><House /></el-icon><span>首页</span></a>
         <a href="/jobs/" class="active" aria-current="page"><el-icon><List /></el-icon><span>岗位投递</span></a>
+        <a href="/pending/"><el-icon><Bell /></el-icon><span>待用户操作</span></a>
         <a href="/settings/"><el-icon><Setting /></el-icon><span>设置</span></a>
       </nav>
       <p class="jobs-sidebar-caption jobs-sidebar-group">了解 OpenHaven</p>
@@ -295,25 +360,57 @@ onUnmounted(() => { for (const timer of pollTimers.values()) clearTimeout(timer)
     <div class="jobs-detail-pane">
       <div class="jobs-detail-toolbar"><span>岗位详情</span><a href="/">返回首页 <el-icon><ArrowRight /></el-icon></a></div>
       <div class="jobs-detail-scroll">
-        <div v-if="task" id="application-status" class="application-task" :class="task.status" role="status">
-          <div><strong>{{ taskLabels[task.status] || task.status }}</strong><p>{{ task.message }}</p><small v-if="task.company">{{ task.company }} · {{ task.opened_role || task.role }}</small></div>
-          <div class="task-actions">
-            <el-button v-if="task.status === 'waiting_user'" type="primary" @click="taskAction('resume')">{{ task.current_step === 'recovery_check' ? '已确认未投递，继续自动投递' : '我已完成，继续自动投递' }}</el-button>
-            <el-button v-if="task.status === 'waiting_user' && task.current_step === 'recovery_check'" :loading="markingSubmitted" @click="confirmRecoveredApplication">已提交，记录结果</el-button>
-            <el-button v-if="taskBusy" @click="taskAction('cancel')">取消任务</el-button>
-          </div>
-        </div>
         <div v-if="!selectedJob" class="jobs-empty">
           <span class="jobs-empty-icon"><el-icon><List /></el-icon></span>
           <strong>选择一个岗位开始</strong>
           <p>从岗位列表选择机会，查看详情并投递简历。</p>
         </div>
         <div v-else class="jobs-detail-content">
-            <div class="detail-head"><span class="section-kicker">APPLICATION</span><h3>{{ selectedJob.company }}</h3></div>
-            <div class="detail-meta"><span>届次：{{ selectedJob.cohorts.join('、') || '未注明' }}</span><span>地点：{{ selectedJob.locations.join('、') || '未注明' }}</span><span>截止：{{ selectedJob.deadline || '未注明' }}</span></div>
-            <p class="detail-roles">招聘岗位：{{ selectedJob.roles }}</p>
-            <p v-if="selectedJob.major_requirement" class="detail-roles">专业要求：{{ selectedJob.major_requirement }}</p>
-            <div v-if="selectedJob.announcement_url" class="detail-links"><a :href="selectedJob.announcement_url" target="_blank" rel="noopener noreferrer">查看公告 ↗</a></div>
+            <article class="job-detail-card" aria-label="岗位信息">
+              <div class="job-card-head">
+                <div><span class="job-card-kicker">岗位信息</span><h2>{{ cardTitle }}</h2><p>{{ selectedJob.company }}</p></div>
+                <span class="job-card-status" :class="selectedJob.application_status">{{ applicationStatusLabels[selectedJob.application_status] }}</span>
+              </div>
+              <div class="job-card-tags">
+                <span v-if="selectedJob.cohorts.length">{{ selectedJob.cohorts.join('、') }}</span>
+                <span v-if="selectedJob.locations.length">{{ selectedJob.locations.join('、') }}</span>
+                <span>截止：{{ selectedJob.deadline || '未注明' }}</span>
+              </div>
+              <div class="job-card-field"><strong>招聘岗位</strong><p>{{ selectedJob.roles }}</p></div>
+              <div v-if="selectedJob.major_requirement" class="job-card-field"><strong>专业要求</strong><p>{{ selectedJob.major_requirement }}</p></div>
+              <div v-if="selectedJob.announcement_url" class="job-card-footer"><a :href="selectedJob.announcement_url" target="_blank" rel="noopener noreferrer">查看招聘公告 ↗</a></div>
+            </article>
+            <section v-if="flowTask" class="task-conversation" aria-label="投递过程">
+              <div class="task-conversation-heading">
+                <h3>投递过程</h3>
+                <span>当前步骤：{{ stepLabels[flowTask.current_step] || flowTask.current_step }}</span>
+              </div>
+              <div class="task-conversation-list">
+                <article v-for="(event, index) in taskEvents" :key="index" class="task-event" :class="[event.kind, { 'user-action': isUserEvent(event), 'system-prompt': isPromptEvent(event) }]">
+                  <div class="task-event-meta"><strong>{{ eventLabel(event) }}</strong><time v-if="event.time">{{ eventTime(event.time) }}</time></div>
+                  <div class="task-event-bubble">
+                    <details v-if="event.kind === 'model_request' || event.kind === 'model_response'">
+                      <summary>{{ event.title }} · 查看完整内容</summary>
+                      <pre>{{ event.content }}</pre>
+                    </details>
+                    <template v-else><strong>{{ event.title }}</strong><p>{{ event.content }}</p></template>
+                  </div>
+                </article>
+              </div>
+              <div v-if="flowTask.documents?.length" class="task-conversation-files">
+                <a v-for="document in flowTask.documents" :key="document.id" :href="document.url" download>{{ document.filename }} ↓</a>
+              </div>
+              <div v-if="task && taskBusy" class="task-conversation-actions">
+                <form v-if="task.status === 'waiting_user' && task.current_step === 'document_link'" class="task-document-link" @submit.prevent="provideDocumentUrl">
+                  <input v-model="documentUrl" type="url" required placeholder="粘贴登记表的 HTTPS 下载链接" aria-label="登记表下载链接" />
+                  <el-button type="primary" native-type="submit" :loading="taskActionBusy">下载并填写</el-button>
+                </form>
+                <el-button v-if="task.status === 'waiting_user' && task.current_step !== 'document_link'" type="primary" :loading="taskActionBusy" :disabled="taskActionBusy" @click="taskAction('resume')">{{ task.current_step === 'recovery_check' ? '已确认未投递，继续自动投递' : '我已完成，继续自动投递' }}</el-button>
+                <el-button v-if="task.status === 'waiting_user' && task.current_step === 'recovery_check'" :disabled="taskActionBusy" @click="confirmRecoveredApplication">已提交，记录结果</el-button>
+                <el-button :disabled="taskActionBusy" @click="taskAction('cancel')">取消任务</el-button>
+              </div>
+              <p v-if="taskActionError" class="task-conversation-error" role="alert">{{ taskActionError }}</p>
+            </section>
             <section v-if="flowTask?.application_flow?.method" class="application-flow-result" aria-label="投递流程解析结果">
               <div class="application-flow-heading"><strong>投递流程解析</strong><span>来源：{{ flowTask.flow_source_type === 'announcement' ? '招聘公告' : '投递链接' }}</span></div>
               <p>投递方式：{{ flowTask.application_flow.method }}</p>
@@ -335,7 +432,7 @@ onUnmounted(() => { for (const timer of pollTimers.values()) clearTimeout(timer)
               </label>
               <el-button type="primary" native-type="submit" :loading="applying" :disabled="taskBusy || selectedRoleApplied">{{ applying ? '正在启动…' : '开始自动投递' }}</el-button>
             </form>
-            <p v-if="selectedJob.can_apply" class="jobs-note">开始后会打开本机浏览器，自动填写可识别的资料字段。无法识别的字段和文件上传会暂停，请在浏览器处理后点继续。</p>
+            <p v-if="selectedJob.can_apply" class="jobs-note">开始后会打开本机浏览器，自动填写可识别的资料字段。宽泛岗位类别会结合个人资料中的职业规划选择具体岗位；无法确认的入口和文件上传会暂停。</p>
             <p v-if="result" class="apply-result" :class="result.type" role="status">{{ result.text }}</p>
         </div>
       </div>

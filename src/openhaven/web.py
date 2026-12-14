@@ -12,15 +12,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from .application_tasks import (
     ApplicationTask, ApplicationTaskManager, HOSPITAL_HOST, application_browser_profile,
 )
 from .candidate_info import normalize_contact_overrides
+from .career_plan import MAX_FILE_BYTES, read_career_plan
+from .document_forms import form_link, form_required, qr_links
 from .job_apply import SiteConfig
 from .lark_jobs import DEFAULT_BASE_URL, LarkJobs
 from .llm import ModelError, OpenAICompatibleClient
+from .role_selection import choose_role
 from .storage import ApplicationRecord, open_state_store
 from .wechat_articles import (
     ArticleReadTaskManager, application_page_url, article_url,
@@ -53,6 +56,7 @@ class JobWebService:
         self.tasks = ApplicationTaskManager(
             self.state, browser_profile, job_loader=self._load_application_job,
             site_loader=self._site_for, flow_parser=self._parse_job_flow,
+            role_ranker=self._rank_roles,
         )
         self._model_lock = threading.Lock()
         self._model_endpoint = os.getenv("OPENHAVEN_LLM_ENDPOINT", "https://heyroute.net/v1/chat/completions")
@@ -68,17 +72,30 @@ class JobWebService:
             self.state, f"{browser_profile}-wechat", llm=self._article_llm()
         )
 
-    def _article_llm(self) -> OpenAICompatibleClient | None:
+    def _article_llm(self, on_event=None) -> OpenAICompatibleClient | None:
         if not self._model_key:
             return None
         return OpenAICompatibleClient(
             endpoint=self._model_endpoint, api_key=self._model_key,
             model=self._model_name, json_mode=False, temperature=None,
-            timeout_seconds=180.0,
+            timeout_seconds=180.0, on_event=on_event,
         )
 
+    def _rank_roles(self, task: ApplicationTask, candidates: list[dict[str, str]]) -> dict[str, Any]:
+        llm = self._article_llm(on_event=task.add_event)
+        if llm is None:
+            raise ValueError("请先在设置中配置解析模型")
+        profile = self.state.get_candidate_info()
+        return choose_role(candidates, profile, llm, task.task_id)
+
     def _parse_job_flow(self, task: ApplicationTask) -> dict[str, Any] | None:
-        llm = self._article_llm()
+        def report(step: str, message: str) -> None:
+            if hasattr(task, "set_step"):
+                task.set_step(step, message)
+            elif hasattr(task, "update"):
+                task.update("running", message)
+
+        llm = self._article_llm(on_event=getattr(task, "add_event", None))
         if llm is None:
             raise ValueError("请先在设置中配置解析模型，再开始自动投递")
         seen = set()
@@ -105,7 +122,7 @@ class JobWebService:
                 if page is None:
                     if used_browser:
                         break
-                    task.update("running", f"{label}需要浏览器读取或验证，正在打开浏览器")
+                    report("read_announcement", f"{label}需要浏览器读取或验证，正在打开浏览器")
                     reader = SimpleNamespace(
                         url=url,
                         check_cancelled=task.check_cancelled,
@@ -115,9 +132,10 @@ class JobWebService:
                         page = read_article(
                             reader, application_browser_profile(self.browser_profile, task.job.record_id)
                         )
-                    except Exception:
+                    except Exception as exc:
                         task.check_cancelled()
-                        errors.append(f"{label}在浏览器中仍无法读取")
+                        detail = str(exc).splitlines()[0][:200]
+                        errors.append(f"{label}在浏览器中仍无法读取：{detail or type(exc).__name__}")
                         break
                     used_browser = True
                 image_text = ""
@@ -129,6 +147,7 @@ class JobWebService:
                         f"图片 {item['index']}：\n{item['text']}" for item in image_texts
                     )
                 try:
+                    report("model_parse", f"正在让模型解析{label}的投递流程")
                     flow = parse_application_flow(
                         page["title"], page["content"], page["links"], page["images"],
                         llm, task.task_id, image_text,
@@ -143,7 +162,16 @@ class JobWebService:
                         break
                     page = None
                     continue
-                return {"source_url": url, "source_type": source_type, "flow": flow}
+                links = page["links"]
+                document_candidate = None
+                if form_required(flow) and not form_link(links) and page["images"]:
+                    report("find_document", "正在检查公告图片中的登记表二维码")
+                    discovered = qr_links(page["images"])
+                    links = [*links, *discovered]
+                    if len(discovered) == 1:
+                        document_candidate = discovered[0]["url"]
+                return {"source_url": url, "source_type": source_type,
+                        "flow": flow, "links": links, "document_candidate": document_candidate}
         raise ValueError("未能解析投递流程：" + "；".join(errors or ["公告和投递页面均无可读内容"]))
 
     def get_model_settings(self) -> dict[str, Any]:
@@ -328,10 +356,33 @@ class JobWebService:
         return self.state.get_candidate_info()
 
     def save_candidate_info(self, payload: dict[str, Any]) -> dict[str, str]:
+        saved = self.state.get_candidate_info()
+        for key in ("career_plan_filename", "career_plan_text"):
+            payload.setdefault(key, saved.get(key, ""))
         return self.state.save_candidate_info(payload)
+
+    def save_career_plan(self, filename: str, data: bytes) -> dict[str, Any]:
+        plan = read_career_plan(filename, data)
+        profile = self.state.get_candidate_info()
+        profile.update(plan)
+        self.state.save_candidate_info(profile)
+        return {"filename": plan["career_plan_filename"], "characters": len(plan["career_plan_text"]),
+                "preview": plan["career_plan_text"][:300]}
+
+    def remove_career_plan(self) -> dict[str, str]:
+        profile = self.state.get_candidate_info()
+        profile.update(career_plan_filename="", career_plan_text="")
+        self.state.save_candidate_info(profile)
+        return {"status": "removed"}
 
     def resume_task(self, task_id: str) -> dict[str, str]:
         return self.tasks.resume(task_id)
+
+    def provide_document_url(self, task_id: str, url: str) -> dict[str, Any]:
+        return self.tasks.provide_document_url(task_id, url)
+
+    def application_document(self, task_id: str, document_id: str) -> tuple[Path, str]:
+        return self.tasks.document_path(task_id, document_id)
 
     def cancel_task(self, task_id: str) -> dict[str, str]:
         return self.tasks.cancel(task_id)
@@ -376,11 +427,23 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             task_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})", parsed.path)
+            document_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})/documents/([0-9a-f]{32})", parsed.path)
             article_match = re.fullmatch(r"/api/articles/([0-9a-f]{32})", parsed.path)
-            if parsed.path not in {"/api/jobs", "/api/model-settings", "/api/candidate-info", "/api/applications/active", "/api/applications/latest"} and not task_match and not article_match:
+            if parsed.path not in {"/api/jobs", "/api/model-settings", "/api/candidate-info", "/api/applications/active", "/api/applications/latest"} and not task_match and not article_match and not document_match:
                 self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
             try:
+                if document_match:
+                    path, filename = service.application_document(*document_match.groups())
+                    data = path.read_bytes()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if path.suffix == ".docx" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename))
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if task_match:
                     result = service.get_task(task_match.group(1))
                 elif parsed.path == "/api/applications/latest":
@@ -411,10 +474,12 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
 
         def do_POST(self) -> None:
             task_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})/(resume|cancel)", self.path)
+            document_link_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})/document-url", self.path)
             article_match = re.fullmatch(r"/api/articles/([0-9a-f]{32})/(resume|cancel)", self.path)
-            if self.path not in {"/api/apply", "/api/articles/read", "/api/model-settings", "/api/candidate-info", "/api/applications/mark-submitted"} and not task_match and not article_match:
-                self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
-                return
+            if self.path not in {"/api/apply", "/api/articles/read", "/api/model-settings", "/api/candidate-info", "/api/applications/mark-submitted"} and not task_match and not article_match and not document_link_match:
+                if self.path != "/api/candidate-info/career-plan":
+                    self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                    return
             if task_match or article_match:
                 try:
                     match = task_match or article_match
@@ -428,6 +493,20 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
                 except ValueError as exc:
                     self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
+            if self.path == "/api/candidate-info/career-plan":
+                try:
+                    if self.headers.get_content_type() != "application/octet-stream":
+                        raise ValueError("请上传职业规划文件")
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= MAX_FILE_BYTES:
+                        raise ValueError("职业规划文件不能为空或超过 4 MB")
+                    filename = unquote(self.headers.get("X-File-Name", ""))
+                    self._send(HTTPStatus.OK, service.save_career_plan(filename, self.rfile.read(length)))
+                except ValueError as exc:
+                    self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                except (OSError, RuntimeError) as exc:
+                    self._send(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+                return
             if self.headers.get_content_type() != "application/json":
                 self._send(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "需要 JSON 请求"})
                 return
@@ -438,7 +517,9 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
                 payload = json.loads(self.rfile.read(length))
                 if not isinstance(payload, dict):
                     raise ValueError("请求格式错误")
-                if self.path == "/api/articles/read":
+                if document_link_match:
+                    result = service.provide_document_url(document_link_match.group(1), payload.get("url", ""))
+                elif self.path == "/api/articles/read":
                     result = service.read_article(payload.get("url"), payload.get("record_id"))
                 elif self.path == "/api/model-settings":
                     result = service.configure_model(payload)
@@ -452,6 +533,15 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
             except (ValueError, json.JSONDecodeError) as exc:
                 self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except (OSError, RuntimeError, KeyError) as exc:
+                self._send(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
+
+        def do_DELETE(self) -> None:
+            if self.path != "/api/candidate-info/career-plan":
+                self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+                return
+            try:
+                self._send(HTTPStatus.OK, service.remove_career_plan())
+            except (OSError, RuntimeError, ValueError) as exc:
                 self._send(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
 
     return Handler

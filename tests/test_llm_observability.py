@@ -14,6 +14,27 @@ from openhaven.prompts import PromptPackage  # noqa: E402
 
 
 class LangfuseTracingTests(unittest.TestCase):
+    def test_records_prompt_and_raw_response_for_task_view(self) -> None:
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'{"choices": [{"message": {"content": "{\\"steps\\": []}"}}]}'
+
+        events = []
+        client = OpenAICompatibleClient("https://model.example", "secret", "test-model",
+                                        on_event=lambda *args: events.append(args))
+        with patch("openhaven.llm.urllib.request.urlopen", return_value=Response()):
+            self.assertEqual(client.complete_json(PromptPackage("system", "user", {})), {"steps": []})
+        self.assertEqual([event[0] for event in events], ["model_request", "model_response"])
+        self.assertIn("系统提示词：\nsystem", events[0][2])
+        self.assertEqual(events[1][2], '{"steps": []}')
+        self.assertNotIn("secret", str(events))
+
     def test_records_exact_model_messages_and_raw_reply(self) -> None:
         captured = {}
 

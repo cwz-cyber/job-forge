@@ -50,6 +50,16 @@ class JobWebServiceTests(unittest.TestCase):
         self.assertEqual(result["jobs"][0]["applied_roles"], [])
         self.assertEqual(result["jobs"][0]["application_status"], "not_submitted")
 
+    def test_career_plan_stays_in_profile_when_basic_info_is_saved(self) -> None:
+        result = self.service.save_career_plan("规划.txt", "希望从事软件研发与智能体开发，长期关注工程落地。".encode())
+        self.assertEqual(result["filename"], "规划.txt")
+        self.service.save_candidate_info({"name": "张三"})
+        profile = self.service.get_candidate_info()
+        self.assertEqual(profile["name"], "张三")
+        self.assertIn("智能体开发", profile["career_plan_text"])
+        self.service.remove_career_plan()
+        self.assertEqual(self.service.get_candidate_info()["career_plan_text"], "")
+
     def test_latest_application_task_exposes_saved_flow(self) -> None:
         self.service.state.save_task({
             "task_id": "a" * 32, "record_id": "rec123", "status": "submitted",

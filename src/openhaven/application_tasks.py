@@ -5,12 +5,13 @@ import re
 import threading
 import uuid
 from dataclasses import asdict, dataclass, field
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .job_apply import SiteConfig, apply_job
+from .document_forms import form_link, form_required, prepare_document
 from .generic_apply import _fill_contact, run_generic
 from .lark_jobs import Job
 from .storage import ApplicationRecord, JsonStateStore
@@ -42,8 +43,13 @@ class ApplicationTask:
     flow_source_url: str = ""
     flow_source_type: str = ""
     application_flow: dict[str, Any] = field(default_factory=dict)
+    flow_context: dict[str, Any] = field(default_factory=dict, repr=False)
+    events: list[dict[str, str]] = field(default_factory=list)
+    documents: list[dict[str, Any]] = field(default_factory=list)
+    document_url: str = field(default="", repr=False)
     contact_token: str = field(default="", repr=False)
     _on_change: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+    _role_ranker: Callable[[ApplicationTask, list[dict[str, str]]], dict[str, Any]] | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _resume: threading.Event = field(default_factory=threading.Event, repr=False)
     _cancelled: bool = field(default=False, repr=False)
@@ -62,6 +68,8 @@ class ApplicationTask:
             "flow_source_url": self.flow_source_url,
             "flow_source_type": self.flow_source_type,
             "application_flow": self.application_flow.copy(),
+            "events": [event.copy() for event in self.events],
+            "documents": [document.copy() for document in self.documents],
             "status": self.status,
             "current_step": self.current_step,
             "message": self.message,
@@ -72,7 +80,9 @@ class ApplicationTask:
             return self._persisted_snapshot_locked()
 
     def _persisted_snapshot_locked(self) -> dict[str, Any]:
-        return {**self._snapshot_locked(), "job": asdict(self.job), "contact_token": self.contact_token}
+        return {**self._snapshot_locked(), "job": asdict(self.job),
+                "contact_token": self.contact_token, "document_url": self.document_url,
+                "flow_context": self.flow_context.copy()}
 
     def _save_locked(self) -> None:
         if self._on_change:
@@ -81,10 +91,38 @@ class ApplicationTask:
     def update(self, status: str, message: str) -> None:
         with self._lock:
             if not self._cancelled:
+                if (status, message) != (self.status, self.message):
+                    self._add_event_locked("agent", "执行步骤", message)
                 self.status = status
                 self.message = message
                 self.current_step = "prepare" if status == "queued" else "open_site" if status == "running" else "finished"
                 self._save_locked()
+
+    def set_step(self, step: str, message: str) -> None:
+        with self._lock:
+            if not self._cancelled:
+                if (step, message) != (self.current_step, self.message):
+                    self._add_event_locked("agent", "执行步骤", message)
+                self.status = "running"
+                self.current_step = step
+                self.message = message
+                self._save_locked()
+
+    def _add_event_locked(self, kind: str, title: str, content: str) -> None:
+        self.events.append({
+            "kind": kind, "title": title, "content": content,
+            "time": datetime.now(timezone.utc).isoformat(),
+        })
+
+    def add_event(self, kind: str, title: str, content: str) -> None:
+        with self._lock:
+            self._add_event_locked(kind, title, content)
+            self._save_locked()
+
+    def rank_roles(self, candidates: list[dict[str, str]]) -> dict[str, Any]:
+        if self._role_ranker is None:
+            raise ValueError("岗位匹配模型尚未配置")
+        return self._role_ranker(self, candidates)
 
     def check_cancelled(self) -> None:
         with self._lock:
@@ -97,22 +135,33 @@ class ApplicationTask:
                 self.opened_role = role
                 self._save_locked()
 
-    def set_application_flow(self, source_url: str, source_type: str, flow: dict[str, Any]) -> None:
+    def set_application_flow(self, source_url: str, source_type: str, flow: dict[str, Any],
+                             links: list[dict[str, str]] | None = None,
+                             document_candidate: str | None = None) -> None:
         with self._lock:
             if not self._cancelled:
                 self.flow_source_url = source_url
                 self.flow_source_type = source_type
                 self.application_flow = flow.copy()
+                self.flow_context = {"links": links or [], "document_candidate": document_candidate}
                 self._save_locked()
 
-    def pause(self, message: str) -> None:
+    def add_document(self, document: dict[str, Any]) -> None:
+        with self._lock:
+            self.documents.append(document)
+            self._add_event_locked("agent", "登记表已自动填写，待核对",
+                                   "已填写字段：" + "、".join(document["filled_fields"]))
+            self._save_locked()
+
+    def pause(self, message: str, step: str = "user_action") -> None:
         with self._lock:
             if self._cancelled:
                 raise TaskCancelled
             self._resume.clear()
             self.status = "waiting_user"
             self.message = message
-            self.current_step = "user_action"
+            self.current_step = step
+            self._add_event_locked("agent", "等待用户操作", message)
             self._save_locked()
         self._resume.wait()
         with self._lock:
@@ -121,15 +170,34 @@ class ApplicationTask:
             self.status = "running"
             self.message = "正在继续投递"
             self.current_step = "continue"
+            self._add_event_locked("agent", "继续执行", self.message)
             self._save_locked()
+
+    def provide_document_url(self, url: str) -> dict[str, Any]:
+        from .wechat_articles import application_page_url
+        safe_url = application_page_url(url)
+        with self._lock:
+            if self.status != "waiting_user" or self.current_step != "document_link":
+                raise ValueError("任务当前没有等待登记表链接")
+            self.document_url = safe_url
+            self.status = "running"
+            self.current_step = "download_document"
+            self.message = "正在下载并填写登记表"
+            self._add_event_locked("user_action", "提供登记表链接", safe_url)
+            self._save_locked()
+            self._resume.set()
+        return self.snapshot()
 
     def resume(self) -> dict[str, str]:
         with self._lock:
             if self.status != "waiting_user":
                 raise ValueError("任务当前不在待用户操作状态")
+            if self.current_step == "document_link":
+                raise ValueError("请先提供登记表下载链接")
             self.status = "running"
             self.message = "正在继续投递"
             self.current_step = "continue"
+            self._add_event_locked("user_action", "用户已确认继续", "我已完成，继续自动投递")
             self._save_locked()
             self._resume.set()
         return self.snapshot()
@@ -142,6 +210,7 @@ class ApplicationTask:
             self.status = "cancelled"
             self.message = "已取消投递"
             self.current_step = "finished"
+            self._add_event_locked("user_action", "取消任务", self.message)
             self._save_locked()
             self._resume.set()
         return self.snapshot()
@@ -156,6 +225,7 @@ class ApplicationTaskManager:
         job_loader: Callable[[str], Job] | None = None,
         site_loader: Callable[[str | None], SiteConfig | None] | None = None,
         flow_parser: Callable[[ApplicationTask], dict[str, Any] | None] | None = None,
+        role_ranker: Callable[[ApplicationTask, list[dict[str, str]]], dict[str, Any]] | None = None,
     ):
         self.state = state
         self.browser_profile = browser_profile
@@ -163,6 +233,7 @@ class ApplicationTaskManager:
         self.job_loader = job_loader
         self.site_loader = site_loader
         self.flow_parser = flow_parser
+        self.role_ranker = role_ranker
         self._tasks: dict[str, ApplicationTask] = {}
         self._pending_recovery: dict[str, tuple[dict[str, str], SiteConfig | None]] = {}
         self._lock = threading.Lock()
@@ -193,10 +264,17 @@ class ApplicationTaskManager:
                     if task.role == role:
                         return task.snapshot()
                     raise ValueError("此岗位已有投递任务，请先完成或取消")
+            previous = self.state.latest_task_for_record(job.record_id)
+            cached = self._cached_flow(previous, job) if previous else None
             token = self.state.encrypt_task_contact(contact)
             task = ApplicationTask(uuid.uuid4().hex, job, role, contact_token=token,
-                                   _on_change=self.state.save_task)
-            self.state.save_task(task.persisted_snapshot())
+                                   flow_source_url=cached["source_url"] if cached else "",
+                                   flow_source_type=cached["source_type"] if cached else "",
+                                   application_flow=cached["flow"] if cached else {},
+                                   flow_context={"links": cached.get("links", []),
+                                                 "document_candidate": cached.get("document_candidate")} if cached else {},
+                                   _on_change=self.state.save_task, _role_ranker=self.role_ranker)
+            task.add_event("user_action", "开始自动投递", f"投递岗位：{role}")
             self._tasks[task.task_id] = task
         thread = threading.Thread(
             target=self._work,
@@ -225,8 +303,25 @@ class ApplicationTaskManager:
     def _public_snapshot(saved: dict[str, Any]) -> dict[str, str]:
         return {key: saved[key] for key in (
             "task_id", "record_id", "company", "role", "opened_role", "flow_source_url", "flow_source_type",
-            "application_flow", "status", "current_step", "message"
+            "application_flow", "events", "documents", "status", "current_step", "message"
         ) if key in saved}
+
+    @staticmethod
+    def _cached_flow(saved: dict[str, Any], job: Job) -> dict[str, Any] | None:
+        source_url = saved.get("flow_source_url")
+        flow = saved.get("application_flow")
+        if (not isinstance(source_url, str) or not source_url
+                or source_url not in {job.announcement_url, job.application_url}
+                or not isinstance(flow, dict) or not isinstance(flow.get("method"), str)
+                or not flow["method"].strip()
+                or (flow["method"] == "待确认" and not flow.get("steps"))):
+            return None
+        context = saved.get("flow_context") or {}
+        if not isinstance(context, dict):
+            context = {}
+        return {"source_url": source_url, "source_type": saved.get("flow_source_type", ""),
+                "flow": flow.copy(), "links": context.get("links") if isinstance(context.get("links"), list) else [],
+                "document_candidate": context.get("document_candidate")}
 
     def _restore(self, saved: dict[str, Any]) -> dict[str, str]:
         job_data = saved.get("job")
@@ -254,8 +349,13 @@ class ApplicationTaskManager:
             flow_source_url=saved.get("flow_source_url", ""),
             flow_source_type=saved.get("flow_source_type", ""),
             application_flow=saved.get("application_flow") or {},
+            flow_context=saved.get("flow_context") or {},
+            events=saved.get("events") or [],
+            documents=saved.get("documents") or [],
+            document_url=saved.get("document_url") or "",
             contact_token=token or self.state.encrypt_task_contact(contact),
             _on_change=self.state.save_task,
+            _role_ranker=self.role_ranker,
         )
         with self._lock:
             existing = self._tasks.get(task.task_id)
@@ -263,7 +363,7 @@ class ApplicationTaskManager:
                 return existing.snapshot()
             self._tasks[task.task_id] = task
             self._pending_recovery[task.task_id] = (contact, site)
-            self.state.save_task(task.persisted_snapshot())
+            task.add_event("agent", "服务重启后待核对", task.message)
         return task.snapshot()
 
     def resume(self, task_id: str) -> dict[str, str]:
@@ -272,9 +372,25 @@ class ApplicationTaskManager:
             pending = self._pending_recovery.pop(task_id, None)
         if pending is None:
             return task.resume()
+        task.add_event("user_action", "用户已确认继续", "已确认未投递，继续自动投递")
         task.update("queued", "正在重新打开招聘网站")
         threading.Thread(target=self._work, args=(task, *pending), daemon=True).start()
         return task.snapshot()
+
+    def provide_document_url(self, task_id: str, url: str) -> dict[str, Any]:
+        return self._task(task_id).provide_document_url(url)
+
+    def document_path(self, task_id: str, document_id: str) -> tuple[Path, str]:
+        snapshot = self.get(task_id)
+        document = next((item for item in snapshot.get("documents", [])
+                         if item.get("id") == document_id), None)
+        if document is None:
+            raise ValueError("登记表不存在")
+        suffix = Path(document["filename"]).suffix
+        path = Path(f"{self.browser_profile}-documents") / task_id / f"{document_id}{suffix}"
+        if not path.is_file():
+            raise ValueError("登记表文件不存在，请重新生成")
+        return path, document["filename"]
 
     def cancel(self, task_id: str) -> dict[str, str]:
         with self._lock:
@@ -287,6 +403,10 @@ class ApplicationTaskManager:
             if saved["status"] not in ACTIVE_STATUSES:
                 raise ValueError("任务已经结束")
             saved.update(status="cancelled", current_step="finished", message="已取消投递")
+            saved.setdefault("events", []).append({
+                "kind": "user_action", "title": "取消任务", "content": "已取消投递",
+                "time": datetime.now(timezone.utc).isoformat(),
+            })
             self.state.save_task(saved)
             return self._public_snapshot(saved)
         return task.cancel()
@@ -299,7 +419,21 @@ class ApplicationTaskManager:
             for task in tasks:
                 self._pending_recovery.pop(task.task_id, None)
         for task in tasks:
+            task.add_event("user_action", "已提交，记录结果", "已在招聘网站确认投递")
             task.update("submitted", "已在招聘网站确认投递并记录")
+        restored_ids = {task.task_id for task in tasks}
+        for saved in self.state.list_active_tasks():
+            if (saved.get("record_id") != record_id or saved.get("role") != role
+                    or saved.get("task_id") in restored_ids):
+                continue
+            saved.setdefault("events", []).append({
+                "kind": "user_action", "title": "已提交，记录结果",
+                "content": "已在招聘网站确认投递",
+                "time": datetime.now(timezone.utc).isoformat(),
+            })
+            saved.update(status="submitted", current_step="finished",
+                         message="已在招聘网站确认投递并记录")
+            self.state.save_task(saved)
 
     def _task(self, task_id: str) -> ApplicationTask:
         with self._lock:
@@ -323,26 +457,60 @@ class ApplicationTaskManager:
             from .auto_apply_graph import build_auto_apply_graph
 
             def parse_flow() -> dict[str, Any]:
+                cached = self._cached_flow(task.persisted_snapshot(), task.job)
+                if cached:
+                    task.add_event("agent", "沿用已解析投递流程", "已从任务记录读取投递流程，继续后续步骤")
+                    return cached
                 if self.flow_parser is None:
                     return {}
-                task.update("running", "正在解析招聘公告与投递流程")
+                task.set_step("parse_flow", "正在解析招聘公告与投递流程")
                 parsed = self.flow_parser(task)
                 if not parsed:
                     raise ValueError("未能解析投递流程，请核对公告和投递链接后重试")
                 task.set_application_flow(
-                    parsed["source_url"], parsed.get("source_type", ""), parsed["flow"]
+                    parsed["source_url"], parsed.get("source_type", ""), parsed["flow"],
+                    parsed.get("links"), parsed.get("document_candidate"),
                 )
                 task.check_cancelled()
                 return parsed
 
             def apply() -> dict[str, str]:
-                task.update("running", "正在打开招聘网站")
+                flow = task.application_flow
+                if form_required(flow) and not task.documents:
+                    links = parsed_flow.get("links", [])
+                    url = task.document_url or form_link(links) or parsed_flow.get("document_candidate")
+                    error = "公告未提供可读取的登记表下载链接"
+                    while True:
+                        if not url:
+                            task.pause(f"{error}。请提供《应聘人员信息登记表》的 HTTPS 下载链接。",
+                                       step="document_link")
+                            url = task.document_url
+                        task.set_step("download_document", "正在下载并填写应聘人员信息登记表")
+                        try:
+                            document = prepare_document(
+                                url, contact,
+                                Path(f"{self.browser_profile}-documents") / task.task_id,
+                            )
+                            break
+                        except (OSError, ValueError) as exc:
+                            error = str(exc).splitlines()[0][:200]
+                            task.add_event("agent", "登记表处理失败", error)
+                            url = ""
+                    document["url"] = document["url"].replace("{task_id}", task.task_id)
+                    task.add_document(document)
+                task.set_step("open_site", "正在打开招聘网站")
                 return self.runner(
                     task, contact, site, self.state,
                     application_browser_profile(self.browser_profile, task.job.record_id),
                 )
 
-            result = build_auto_apply_graph(task.check_cancelled, parse_flow, apply).invoke({})["result"]
+            parsed_flow: dict[str, Any] = {}
+
+            def parse_and_remember() -> dict[str, Any]:
+                parsed_flow.update(parse_flow())
+                return parsed_flow
+
+            result = build_auto_apply_graph(task.check_cancelled, parse_and_remember, apply).invoke({})["result"]
             status = result["status"]
             task.update(status, result.get("detail") or {
                 "submitted": "投递成功，已记录到本地台账",
