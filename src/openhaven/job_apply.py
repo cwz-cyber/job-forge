@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -9,6 +10,8 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .lark_jobs import Job
+from .llm import ModelError
+from .role_selection import NoSuitableRole, match_role, role_options
 from .storage import ApplicationRecord, JsonStateStore
 
 
@@ -55,6 +58,44 @@ def _check_host(url: str, hosts: tuple[str, ...]) -> None:
         raise ValueError(f"投递页面域名不在站点配置中：{parsed.hostname or url}")
 
 
+def _select_configured_role(selector: Any, requested: str, saved: Sequence[str],
+                            rank: Any, pause: Callable[[str], None] | None) -> str:
+    native = selector.count() == 1 and selector.evaluate("element => element.tagName") == "SELECT"
+    while True:
+        if native:
+            options = selector.locator('option:not([value=""])')
+        else:
+            exact = selector.get_by_text(requested, exact=True)
+            if exact.count() == 1 and exact.is_visible():
+                exact.click()
+                return requested
+            options = selector.locator('a:visible, button:visible, [role=option]:visible, '
+                                       'li:visible:not(:has(a, button, [role=option])), '
+                                       '[class*="role-option"]:visible, [class*="job-option"]:visible')
+        try:
+            match = match_role(role_options(options), requested, saved, rank)
+        except NoSuitableRole:
+            raise
+        except (ValueError, ModelError):
+            match = None
+        if match is not None:
+            candidate, _ = match
+            option = candidate["locator"]
+            if native:
+                selector.select_option(index=option.evaluate("option => option.index"))
+            else:
+                option.click()
+            return candidate["title"]
+        message = f"未能自动匹配“{requested}”岗位。请在招聘页面确认可选岗位"
+        if pause is None:
+            raise ValueError(message)
+        pause(message + "后点继续")
+        if native:
+            chosen = selector.evaluate("element => element.value && element.selectedOptions[0]?.label")
+            if chosen and not chosen.startswith("请"):
+                return chosen.strip()
+
+
 def apply_job(
     job: Job,
     role: str,
@@ -65,12 +106,15 @@ def apply_job(
     pause_for_login: bool = False,
     check_cancelled: Callable[[], None] | None = None,
     pause_for_upload: Callable[[str], None] | None = None,
+    rank_roles: Callable[[list[dict[str, str]]], dict[str, Any]] | None = None,
+    saved_roles: Sequence[str] = (),
+    on_role_selected: Callable[[str], None] | None = None,
 ) -> dict[str, str]:
     if not job.application_url:
         raise ValueError("此记录没有可用的投递链接")
     if not role.strip():
         raise ValueError("必须指定要投递的岗位")
-    if role.strip() not in (item.strip() for item in re.split(r"[,，;；\n]+", job.roles)):
+    if role.strip() not in (item.strip() for item in re.split(r"[,，、;；\n]+", job.roles)):
         raise ValueError("指定岗位不在飞书记录的招聘岗位中")
     if "role" not in site.fields.values() and not site.role_selector and not site.job_specific_link:
         raise ValueError("站点配置未说明如何选择指定岗位")
@@ -110,8 +154,15 @@ def apply_job(
             )
             _check_host(page.url, site.hosts)
             if site.role_selector:
-                page.locator(site.role_selector).get_by_text(role, exact=True).click()
+                role = _select_configured_role(page.locator(site.role_selector), role,
+                                               saved_roles, rank_roles, pause_for_upload)
                 _check_host(page.url, site.hosts)
+                if any(item.application_id.startswith(f"{job.record_id}:") and item.role == role
+                       and item.status == "已投递" for item in state.list_applications()):
+                    return {"status": "already_submitted", "company": job.company, "role": role}
+                values["role"] = role
+            if on_role_selected:
+                on_role_selected(role)
             for selector, key in site.fields.items():
                 field = page.locator(selector)
                 if field.count() != 1:

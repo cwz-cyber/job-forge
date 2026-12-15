@@ -16,20 +16,29 @@ const candidateInfo = ref({
   undergraduate_major: '', undergraduate_major_code: '',
   masters_major: '', masters_major_code: '',
   doctorate_major: '', doctorate_major_code: '', highest_education_period: '',
+  resume_status: '', resume_website: '', resume_photo: '',
 })
 const profileSaving = ref(false)
+const resumePhotoReading = ref(false)
 const profileError = ref('')
 const profileMessage = ref('')
 const careerPlan = ref({ filename: '', preview: '', characters: 0 })
 const careerPlanBusy = ref(false)
+const resume = ref({ filename: '', preview: '', characters: 0 })
+const resumeBusy = ref(false)
 
 function setProfile(data) {
-  const { career_plan_filename, career_plan_text, ...basic } = data
+  const { career_plan_filename, career_plan_text, resume_filename, resume_text, ...basic } = data
   candidateInfo.value = { ...candidateInfo.value, ...basic }
   careerPlan.value = {
     filename: career_plan_filename || '',
     preview: (career_plan_text || '').slice(0, 300),
     characters: (career_plan_text || '').length,
+  }
+  resume.value = {
+    filename: resume_filename || '',
+    preview: (resume_text || '').slice(0, 300),
+    characters: (resume_text || '').length,
   }
 }
 
@@ -67,12 +76,30 @@ async function saveProfile() {
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '用户信息保存失败')
     setProfile(data)
-    profileMessage.value = '已保存，自动投递时会使用这些信息。'
+    profileMessage.value = '用户信息已保存。'
   } catch (cause) {
     profileError.value = cause.message || '用户信息保存失败'
   } finally {
     profileSaving.value = false
   }
+}
+
+function selectResumePhoto(event) {
+  const file = event.target.files?.[0]
+  event.target.value = ''
+  if (!file) return
+  profileMessage.value = ''
+  if (!['image/jpeg', 'image/png'].includes(file.type) || file.size > 512 * 1024) {
+    profileError.value = '请选择 JPG 或 PNG 图片（最大 512 KB）。'
+    return
+  }
+  profileError.value = ''
+  resumePhotoReading.value = true
+  const reader = new FileReader()
+  reader.onload = () => { candidateInfo.value.resume_photo = reader.result }
+  reader.onerror = () => { profileError.value = '照片读取失败，请重新选择。' }
+  reader.onloadend = () => { resumePhotoReading.value = false }
+  reader.readAsDataURL(file)
 }
 
 async function uploadCareerPlan(event) {
@@ -113,6 +140,47 @@ async function removeCareerPlan() {
     profileError.value = cause.message || '删除失败'
   } finally {
     careerPlanBusy.value = false
+  }
+}
+
+async function uploadResume(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  profileError.value = ''
+  profileMessage.value = ''
+  resumeBusy.value = true
+  try {
+    const response = await fetch('/api/candidate-info/resume', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream', 'X-File-Name': encodeURIComponent(file.name) },
+      body: file,
+    })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || '基本简历上传失败')
+    resume.value = data
+    profileMessage.value = '基本简历已保存，可在岗位详情中生成优化稿。'
+  } catch (cause) {
+    profileError.value = cause.message || '基本简历上传失败'
+  } finally {
+    resumeBusy.value = false
+    event.target.value = ''
+  }
+}
+
+async function removeResume() {
+  profileError.value = ''
+  profileMessage.value = ''
+  resumeBusy.value = true
+  try {
+    const response = await fetch('/api/candidate-info/resume', { method: 'DELETE' })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || '删除失败')
+    resume.value = { filename: '', preview: '', characters: 0 }
+    profileMessage.value = '基本简历已删除。'
+  } catch (cause) {
+    profileError.value = cause.message || '删除失败'
+  } finally {
+    resumeBusy.value = false
   }
 }
 
@@ -186,8 +254,25 @@ async function save() {
           <label>博士就读专业<input v-model="candidateInfo.doctorate_major" maxlength="150" /></label>
           <label>博士专业代码<input v-model="candidateInfo.doctorate_major_code" maxlength="32" /></label>
           <label>最高学历起止时间<input v-model="candidateInfo.highest_education_period" maxlength="40" placeholder="例如：2022.09–2025.06" /></label>
-          <el-button type="primary" native-type="submit" :loading="profileSaving">保存用户信息</el-button>
+          <h3>简历基本信息</h3>
+          <label>求职状态<input v-model="candidateInfo.resume_status" maxlength="80" placeholder="例如：应届毕业生 · 随时到岗" /></label>
+          <label>个人主页<input v-model="candidateInfo.resume_website" type="url" maxlength="254" placeholder="https://…" /></label>
+          <label>简历照片 <small>JPG 或 PNG，最大 512 KB</small><input type="file" accept="image/jpeg,image/png" :disabled="resumePhotoReading || profileSaving" @change="selectResumePhoto" /></label>
+          <div v-if="candidateInfo.resume_photo" class="settings-resume-photo">
+            <img :src="candidateInfo.resume_photo" alt="简历照片预览" />
+            <el-button :disabled="resumePhotoReading || profileSaving" @click="candidateInfo.resume_photo = ''">移除照片</el-button>
+          </div>
+          <el-button type="primary" native-type="submit" :loading="profileSaving" :disabled="resumePhotoReading">保存用户信息</el-button>
         </form>
+        <div class="settings-form career-plan-profile">
+          <h3>基本简历</h3>
+          <p class="settings-hint">上传后提取文字并加密保存，用于按岗位生成通用模板的优化稿。支持 TXT、MD、DOCX、PDF，最大 4 MB。</p>
+          <input type="file" accept=".txt,.md,.docx,.pdf" :disabled="resumeBusy" aria-label="上传基本简历" @change="uploadResume" />
+          <p v-if="resume.filename">已导入：{{ resume.filename }}（{{ resume.characters }} 字）</p>
+          <p v-if="resume.preview" class="settings-hint">内容预览：{{ resume.preview }}</p>
+          <a v-if="resume.filename" href="/api/candidate-info/resume" download>下载原始简历</a>
+          <el-button v-if="resume.filename" :disabled="resumeBusy" @click="removeResume">删除基本简历</el-button>
+        </div>
         <div class="settings-form career-plan-profile">
           <h3>职业规划文件</h3>
           <p class="settings-hint">用于从招聘网站的具体岗位中选择更合适的一项。支持 TXT、MD、DOCX、PDF，文件中的文字会加密保存。</p>

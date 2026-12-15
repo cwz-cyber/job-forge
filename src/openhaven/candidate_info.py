@@ -3,6 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 
+MAX_RESUME_PHOTO_BYTES = 512 * 1024
+RESUME_PROFILE_FIELDS = ("resume_status", "resume_website", "resume_photo")
+
 FIELD_LIMITS = {
     "name": 100, "phone": 32, "email": 254, "id_number": 32,
     "gender": 16, "birth_month": 7, "ethnicity": 40,
@@ -14,6 +17,9 @@ FIELD_LIMITS = {
     "doctorate_major": 150, "doctorate_major_code": 32,
     "highest_education_period": 40,
     "career_plan_filename": 180, "career_plan_text": 20000,
+    "resume_filename": 180, "resume_text": 30000,
+    "resume_status": 80, "resume_website": 254,
+    "resume_photo": 4 * ((MAX_RESUME_PHOTO_BYTES + 2) // 3) + 32,
 }
 
 
@@ -25,7 +31,7 @@ def normalize_candidate_info(value: Any) -> dict[str, str]:
     result = {}
     for field, limit in FIELD_LIMITS.items():
         item = value.get(field, "")
-        forbidden = "\x00" if field == "career_plan_text" else "\r\n\x00"
+        forbidden = "\x00" if field in {"career_plan_text", "resume_text"} else "\r\n\x00"
         if not isinstance(item, str) or len(item.strip()) > limit or any(char in item for char in forbidden):
             raise ValueError(f"{field} 格式错误")
         result[field] = item.strip()

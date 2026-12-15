@@ -17,13 +17,14 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from .application_tasks import (
     ApplicationTask, ApplicationTaskManager, HOSPITAL_HOST, application_browser_profile,
 )
-from .candidate_info import normalize_contact_overrides
+from .candidate_info import RESUME_PROFILE_FIELDS, normalize_contact_overrides
 from .career_plan import MAX_FILE_BYTES, read_career_plan
 from .document_forms import form_link, form_required, qr_links
 from .job_apply import SiteConfig
-from .lark_jobs import DEFAULT_BASE_URL, LarkJobs
+from .lark_jobs import DEFAULT_BASE_URL, Job, LarkJobs
 from .llm import ModelError, OpenAICompatibleClient
-from .role_selection import choose_role
+from .role_selection import choose_role, shortlist_role_titles
+from .resume import optimize_resume, read_resume, parse_resume_photo
 from .storage import ApplicationRecord, open_state_store
 from .wechat_articles import (
     ArticleReadTaskManager, application_page_url, article_url,
@@ -56,7 +57,7 @@ class JobWebService:
         self.tasks = ApplicationTaskManager(
             self.state, browser_profile, job_loader=self._load_application_job,
             site_loader=self._site_for, flow_parser=self._parse_job_flow,
-            role_ranker=self._rank_roles,
+            role_ranker=self._rank_roles, role_shortlister=self._shortlist_roles,
         )
         self._model_lock = threading.Lock()
         self._model_endpoint = os.getenv("OPENHAVEN_LLM_ENDPOINT", "https://heyroute.net/v1/chat/completions")
@@ -86,7 +87,13 @@ class JobWebService:
         if llm is None:
             raise ValueError("请先在设置中配置解析模型")
         profile = self.state.get_candidate_info()
-        return choose_role(candidates, profile, llm, task.task_id)
+        return choose_role(candidates, profile, llm, task.task_id, task.role)
+
+    def _shortlist_roles(self, task: ApplicationTask, titles: list[str]) -> list[int]:
+        llm = self._article_llm(on_event=task.add_event)
+        if llm is None:
+            raise ValueError("请先在设置中配置解析模型")
+        return shortlist_role_titles(titles, self.state.get_candidate_info(), llm, task.task_id, task.role)
 
     def _parse_job_flow(self, task: ApplicationTask) -> dict[str, Any] | None:
         def report(step: str, message: str) -> None:
@@ -237,19 +244,25 @@ class JobWebService:
         self, keyword: str = "", limit: int = 20,
         role_keyword: str = "", major_keyword: str = "", status: str = "all",
     ) -> dict[str, Any]:
-        if status not in {"all", "not_submitted", "submitted"}:
+        if status not in {"all", "not_submitted", "submitted", "unsuitable"}:
             raise ValueError("投递状态筛选条件无效")
         if not 1 <= limit <= 200:
             raise ValueError("limit 必须在 1 到 200 之间")
         source = LarkJobs(self.base_url)
-        submitted_records = [item for item in self.state.list_applications() if item.status == "已投递"]
-        applied = {item.application_id for item in submitted_records}
+        records = self.state.list_applications()
+        applied = {item.application_id for item in records if item.status == "已投递"}
+        unsuitable = {item.application_id: item.notes or "" for item in records if item.status == "不合适"}
         rows = []
 
         def job_row(job: Any) -> dict[str, Any]:
             roles = list(dict.fromkeys(role.strip() for role in re.split(r"[,，、;；\n]+", job.roles) if role.strip()))
             applied_roles = [role for role in roles if f"{job.record_id}:{role}" in applied]
-            application_status = "submitted" if roles and len(applied_roles) == len(roles) else "partial" if applied_roles else "not_submitted"
+            unsuitable_roles = {role: unsuitable[f"{job.record_id}:{role}"]
+                                for role in roles if f"{job.record_id}:{role}" in unsuitable}
+            if applied_roles:
+                application_status = "submitted" if len(applied_roles) == len(roles) else "partial"
+            else:
+                application_status = "unsuitable" if roles and len(unsuitable_roles) == len(roles) else "not_submitted"
             target_url = _target_url(job)
             site = self._site_for(target_url)
             parsed = urlparse(target_url or "")
@@ -260,12 +273,14 @@ class JobWebService:
                 "application_mode": "supported" if hospital or site else "guided",
                 "required_fields": sorted(set(site.fields.values()) - {"role"}) if site else ([] if hospital else ["name", "email", "phone"]),
                 "applied_roles": applied_roles,
+                "unsuitable_roles": unsuitable_roles,
                 "application_status": application_status,
             }
 
-        if status == "submitted":
-            record_ids = list(dict.fromkeys(item.application_id.partition(":")[0]
-                                                for item in submitted_records if ":" in item.application_id))
+        if status in {"submitted", "unsuitable"}:
+            outcome = "已投递" if status == "submitted" else "不合适"
+            record_ids = list(dict.fromkeys(item.application_id.partition(":")[0] for item in records
+                                            if item.status == outcome and ":" in item.application_id))
             for start in range(0, len(record_ids), 100):
                 for job in source.get_jobs(record_ids[start:start + 100]):
                     if any(term and term.strip().casefold() not in value.casefold() for term, value in (
@@ -273,7 +288,8 @@ class JobWebService:
                     )):
                         continue
                     row = job_row(job)
-                    if row["application_status"] != "not_submitted":
+                    outcome_roles = row["applied_roles"] if status == "submitted" else row["unsuitable_roles"]
+                    if outcome_roles:
                         rows.append(row)
                         if len(rows) > limit:
                             return {"jobs": rows[:limit], "has_more": True}
@@ -290,7 +306,7 @@ class JobWebService:
             )
             for job in page:
                 row = job_row(job)
-                if status == "not_submitted" and row["application_status"] != "not_submitted":
+                if status == "not_submitted" and (row["application_status"] != "not_submitted" or row["unsuitable_roles"]):
                     continue
                 rows.append(row)
                 if status != "all" and len(rows) > limit:
@@ -327,18 +343,41 @@ class JobWebService:
     def _load_application_job(self, record_id: str):
         return LarkJobs(self.base_url).get_job(record_id)
 
+    def _application_role(self, job: Job, profile: dict[str, str]) -> str:
+        for task in self.tasks.list_active():
+            if task.get("record_id") == job.record_id and task.get("role"):
+                return task["role"]
+        roles = list(dict.fromkeys(item.strip() for item in re.split(r"[,，、;；\n]+", job.roles) if item.strip()))
+        if not roles:
+            raise ValueError("招聘记录没有可供匹配的岗位")
+        applied = {item.application_id for item in self.state.list_applications() if item.status == "已投递"}
+        candidates = [role for role in roles if f"{job.record_id}:{role}" not in applied]
+        if not candidates:
+            raise ValueError("这条招聘记录的岗位均已投递")
+        if len(candidates) == 1:
+            return candidates[0]
+        llm = self._article_llm()
+        if llm is None:
+            raise ValueError("请先在设置中配置岗位匹配模型")
+        choices = shortlist_role_titles(candidates, profile, llm)
+        if not choices:
+            raise ValueError("招聘记录中没有与现有职业规划或专业背景匹配的岗位")
+        return candidates[choices[0]]
+
     def apply(self, payload: dict[str, Any]) -> dict[str, str]:
         record_id = str(payload.get("record_id") or "")
-        role = str(payload.get("role") or "")
+        role = str(payload.get("role") or "").strip()
         contact = self.state.get_candidate_info()
         if "contact" in payload:
             contact.update(normalize_contact_overrides(payload["contact"]))
+        for key in RESUME_PROFILE_FIELDS:
+            contact.pop(key, None)
         job = LarkJobs(self.base_url).get_job(record_id)
         target_url = _target_url(job)
         if not target_url:
             raise ValueError("该岗位没有可用的 HTTPS 投递链接")
         site = self._site_for(target_url)
-        return self.tasks.start(job, role, contact, site)
+        return self.tasks.start(job, role or self._application_role(job, contact), contact, site)
 
     def get_task(self, task_id: str) -> dict[str, str]:
         return self.tasks.get(task_id)
@@ -357,9 +396,43 @@ class JobWebService:
 
     def save_candidate_info(self, payload: dict[str, Any]) -> dict[str, str]:
         saved = self.state.get_candidate_info()
-        for key in ("career_plan_filename", "career_plan_text"):
+        for key in ("career_plan_filename", "career_plan_text", "resume_filename", "resume_text", *RESUME_PROFILE_FIELDS):
             payload.setdefault(key, saved.get(key, ""))
+        if payload["resume_photo"]:
+            parse_resume_photo(payload["resume_photo"])
         return self.state.save_candidate_info(payload)
+
+    def save_resume(self, filename: str, data: bytes) -> dict[str, Any]:
+        parsed = read_resume(filename, data)
+        self.state.save_resume_file(data)
+        profile = self.state.get_candidate_info()
+        profile.update(parsed)
+        self.state.save_candidate_info(profile)
+        return {"filename": parsed["resume_filename"], "characters": len(parsed["resume_text"]),
+                "preview": parsed["resume_text"][:300]}
+
+    def remove_resume(self) -> dict[str, str]:
+        profile = self.state.get_candidate_info()
+        profile.update(resume_filename="", resume_text="")
+        self.state.save_candidate_info(profile)
+        self.state.remove_resume_file()
+        return {"status": "removed"}
+
+    def base_resume_file(self) -> tuple[str, bytes]:
+        filename = self.state.get_candidate_info().get("resume_filename", "")
+        data = self.state.load_resume_file()
+        if not filename or data is None:
+            raise ValueError("尚未保存基本简历文件")
+        return filename, data
+
+    def optimize_resume(self, payload: dict[str, Any]) -> dict[str, Any]:
+        llm = self._article_llm()
+        if llm is None:
+            raise ValueError("请先在设置中配置解析模型")
+        role, jd_text = payload.get("role"), payload.get("jd_text")
+        if not isinstance(role, str) or not isinstance(jd_text, str):
+            raise ValueError("请填写目标岗位和岗位描述")
+        return optimize_resume(self.state.get_candidate_info(), role, jd_text, llm)
 
     def save_career_plan(self, filename: str, data: bytes) -> dict[str, Any]:
         plan = read_career_plan(filename, data)
@@ -429,10 +502,20 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
             task_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})", parsed.path)
             document_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})/documents/([0-9a-f]{32})", parsed.path)
             article_match = re.fullmatch(r"/api/articles/([0-9a-f]{32})", parsed.path)
-            if parsed.path not in {"/api/jobs", "/api/model-settings", "/api/candidate-info", "/api/applications/active", "/api/applications/latest"} and not task_match and not article_match and not document_match:
+            if parsed.path not in {"/api/jobs", "/api/model-settings", "/api/candidate-info", "/api/candidate-info/resume", "/api/applications/active", "/api/applications/latest"} and not task_match and not article_match and not document_match:
                 self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
             try:
+                if parsed.path == "/api/candidate-info/resume":
+                    filename, data = service.base_resume_file()
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename))
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 if document_match:
                     path, filename = service.application_document(*document_match.groups())
                     data = path.read_bytes()
@@ -476,8 +559,8 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
             task_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})/(resume|cancel)", self.path)
             document_link_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})/document-url", self.path)
             article_match = re.fullmatch(r"/api/articles/([0-9a-f]{32})/(resume|cancel)", self.path)
-            if self.path not in {"/api/apply", "/api/articles/read", "/api/model-settings", "/api/candidate-info", "/api/applications/mark-submitted"} and not task_match and not article_match and not document_link_match:
-                if self.path != "/api/candidate-info/career-plan":
+            if self.path not in {"/api/apply", "/api/articles/read", "/api/model-settings", "/api/candidate-info", "/api/applications/mark-submitted", "/api/resumes/optimize"} and not task_match and not article_match and not document_link_match:
+                if self.path not in {"/api/candidate-info/career-plan", "/api/candidate-info/resume"}:
                     self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                     return
             if task_match or article_match:
@@ -493,15 +576,16 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
                 except ValueError as exc:
                     self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
-            if self.path == "/api/candidate-info/career-plan":
+            if self.path in {"/api/candidate-info/career-plan", "/api/candidate-info/resume"}:
                 try:
                     if self.headers.get_content_type() != "application/octet-stream":
-                        raise ValueError("请上传职业规划文件")
+                        raise ValueError("请上传文件")
                     length = int(self.headers.get("Content-Length", "0"))
                     if not 0 < length <= MAX_FILE_BYTES:
-                        raise ValueError("职业规划文件不能为空或超过 4 MB")
+                        raise ValueError("文件不能为空或超过 4 MB")
                     filename = unquote(self.headers.get("X-File-Name", ""))
-                    self._send(HTTPStatus.OK, service.save_career_plan(filename, self.rfile.read(length)))
+                    save = service.save_resume if self.path.endswith("/resume") else service.save_career_plan
+                    self._send(HTTPStatus.OK, save(filename, self.rfile.read(length)))
                 except ValueError as exc:
                     self._send(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 except (OSError, RuntimeError) as exc:
@@ -527,6 +611,8 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
                     result = service.save_candidate_info(payload)
                 elif self.path == "/api/applications/mark-submitted":
                     result = service.mark_submitted(payload)
+                elif self.path == "/api/resumes/optimize":
+                    result = service.optimize_resume(payload)
                 else:
                     result = service.apply(payload)
                 self._send(HTTPStatus.OK, result)
@@ -536,11 +622,12 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
                 self._send(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
 
         def do_DELETE(self) -> None:
-            if self.path != "/api/candidate-info/career-plan":
+            if self.path not in {"/api/candidate-info/career-plan", "/api/candidate-info/resume"}:
                 self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
             try:
-                self._send(HTTPStatus.OK, service.remove_career_plan())
+                remove = service.remove_resume if self.path.endswith("/resume") else service.remove_career_plan
+                self._send(HTTPStatus.OK, remove())
             except (OSError, RuntimeError, ValueError) as exc:
                 self._send(HTTPStatus.BAD_GATEWAY, {"error": str(exc)})
 

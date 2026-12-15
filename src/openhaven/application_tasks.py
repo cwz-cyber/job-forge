@@ -13,6 +13,8 @@ from urllib.parse import urlparse
 from .job_apply import SiteConfig, apply_job
 from .document_forms import form_link, form_required, prepare_document
 from .generic_apply import _fill_contact, run_generic
+from .llm import ModelError
+from .role_selection import NoSuitableRole, match_role, role_options
 from .lark_jobs import Job
 from .storage import ApplicationRecord, JsonStateStore
 
@@ -40,6 +42,9 @@ class ApplicationTask:
     message: str = "正在准备投递"
     current_step: str = "prepare"
     opened_role: str = ""
+    target_role: str = ""
+    target_roles: list[str] = field(default_factory=list)
+    target_role_descriptions: dict[str, str] = field(default_factory=dict)
     flow_source_url: str = ""
     flow_source_type: str = ""
     application_flow: dict[str, Any] = field(default_factory=dict)
@@ -49,7 +54,10 @@ class ApplicationTask:
     document_url: str = field(default="", repr=False)
     contact_token: str = field(default="", repr=False)
     _on_change: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+    _on_flow_change: Callable[[str, str, dict[str, Any], dict[str, Any]], None] | None = field(default=None, repr=False)
+    _on_target_role_change: Callable[[str, str], None] | None = field(default=None, repr=False)
     _role_ranker: Callable[[ApplicationTask, list[dict[str, str]]], dict[str, Any]] | None = field(default=None, repr=False)
+    _role_shortlister: Callable[[ApplicationTask, list[str]], list[int]] | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _resume: threading.Event = field(default_factory=threading.Event, repr=False)
     _cancelled: bool = field(default=False, repr=False)
@@ -65,6 +73,9 @@ class ApplicationTask:
             "company": self.job.company,
             "role": self.role,
             "opened_role": self.opened_role,
+            "target_role": self.target_role,
+            "target_roles": self.target_roles.copy(),
+            "target_role_descriptions": self.target_role_descriptions.copy(),
             "flow_source_url": self.flow_source_url,
             "flow_source_type": self.flow_source_type,
             "application_flow": self.application_flow.copy(),
@@ -124,16 +135,53 @@ class ApplicationTask:
             raise ValueError("岗位匹配模型尚未配置")
         return self._role_ranker(self, candidates)
 
+    def shortlist_roles(self, titles: list[str]) -> list[int]:
+        if self._role_shortlister is None:
+            raise ValueError("岗位初筛模型尚未配置")
+        return self._role_shortlister(self, titles)
+
     def check_cancelled(self) -> None:
         with self._lock:
             if self._cancelled:
                 raise TaskCancelled
 
+    def mark_unsuitable(self, state: JsonStateStore, reason: str) -> None:
+        with self._lock:
+            if self._cancelled:
+                return
+            state.mark_application_unsuitable(self.job.record_id, self.job.company, self.role,
+                                               self.job.announcement_url, reason)
+            self.status, self.message, self.current_step = "unsuitable", reason, "finished"
+            self._add_event_locked("agent", "不合适", reason)
+            self._save_locked()
+
     def set_opened_role(self, role: str) -> None:
         with self._lock:
-            if role != self.opened_role:
-                self.opened_role = role
+            changed = role != self.opened_role
+            self.opened_role = role
+            if role and (role != self.target_role or not self.target_roles
+                         or self.target_roles[-1] != role):
+                self._set_target_role_locked(role)
+            elif changed:
                 self._save_locked()
+
+    def set_target_role(self, role: str, description: str = "") -> None:
+        with self._lock:
+            if role and (role != self.target_role or not self.target_roles
+                         or self.target_roles[-1] != role
+                         or description and description != self.target_role_descriptions.get(role, "")):
+                self._set_target_role_locked(role, description)
+
+    def _set_target_role_locked(self, role: str, description: str = "") -> None:
+        self.target_role = role
+        if role in self.target_roles:
+            self.target_roles.remove(role)
+        self.target_roles.append(role)
+        if description:
+            self.target_role_descriptions[role] = description
+        self._save_locked()
+        if self._on_target_role_change:
+            self._on_target_role_change(role, self.target_role_descriptions.get(role, ""))
 
     def set_application_flow(self, source_url: str, source_type: str, flow: dict[str, Any],
                              links: list[dict[str, str]] | None = None,
@@ -145,6 +193,8 @@ class ApplicationTask:
                 self.application_flow = flow.copy()
                 self.flow_context = {"links": links or [], "document_candidate": document_candidate}
                 self._save_locked()
+                if self._on_flow_change:
+                    self._on_flow_change(source_url, source_type, self.application_flow, self.flow_context)
 
     def add_document(self, document: dict[str, Any]) -> None:
         with self._lock:
@@ -153,7 +203,8 @@ class ApplicationTask:
                                    "已填写字段：" + "、".join(document["filled_fields"]))
             self._save_locked()
 
-    def pause(self, message: str, step: str = "user_action") -> None:
+    def pause(self, message: str, step: str = "user_action", *,
+              resume_when: Callable[[], bool] | None = None) -> None:
         with self._lock:
             if self._cancelled:
                 raise TaskCancelled
@@ -163,12 +214,19 @@ class ApplicationTask:
             self.current_step = step
             self._add_event_locked("agent", "等待用户操作", message)
             self._save_locked()
-        self._resume.wait()
+        ready = False
+        if resume_when is None:
+            self._resume.wait()
+        else:
+            while not self._resume.wait(1):
+                if resume_when():
+                    ready = True
+                    break
         with self._lock:
             if self._cancelled:
                 raise TaskCancelled
             self.status = "running"
-            self.message = "正在继续投递"
+            self.message = "已检测到登录成功，正在继续投递" if ready else "正在继续投递"
             self.current_step = "continue"
             self._add_event_locked("agent", "继续执行", self.message)
             self._save_locked()
@@ -226,6 +284,7 @@ class ApplicationTaskManager:
         site_loader: Callable[[str | None], SiteConfig | None] | None = None,
         flow_parser: Callable[[ApplicationTask], dict[str, Any] | None] | None = None,
         role_ranker: Callable[[ApplicationTask, list[dict[str, str]]], dict[str, Any]] | None = None,
+        role_shortlister: Callable[[ApplicationTask, list[str]], list[int]] | None = None,
     ):
         self.state = state
         self.browser_profile = browser_profile
@@ -234,6 +293,7 @@ class ApplicationTaskManager:
         self.site_loader = site_loader
         self.flow_parser = flow_parser
         self.role_ranker = role_ranker
+        self.role_shortlister = role_shortlister
         self._tasks: dict[str, ApplicationTask] = {}
         self._pending_recovery: dict[str, tuple[dict[str, str], SiteConfig | None]] = {}
         self._lock = threading.Lock()
@@ -265,15 +325,45 @@ class ApplicationTaskManager:
                         return task.snapshot()
                     raise ValueError("此岗位已有投递任务，请先完成或取消")
             previous = self.state.latest_task_for_record(job.record_id)
-            cached = self._cached_flow(previous, job) if previous else None
+            flow_record = self.state.get_application_flow(job.record_id, job.application_url)
+            cached = self._cached_flow(flow_record, job) if flow_record else None
+            if not cached and previous:
+                cached = self._cached_flow(previous, job)
+            if cached and not (flow_record and self._cached_flow(flow_record, job)):
+                self.state.save_application_flow(
+                    job.record_id, job.application_url, cached["source_url"], cached["source_type"],
+                    cached["flow"], {"links": cached["links"],
+                                      "document_candidate": cached["document_candidate"]},
+                )
+            target_roles = self._stored_target_roles(flow_record, role)
+            target_role_descriptions = self._stored_target_role_descriptions(flow_record, role)
+            if not target_roles:
+                old_target = self.state.latest_target_role_for_record(job.record_id, role, job.application_url)
+                if old_target:
+                    target_roles = [old_target]
+            if (not target_roles and previous and previous.get("role") == role
+                    and (previous.get("job") or {}).get("application_url") == job.application_url):
+                old_target = previous.get("opened_role") or ""
+                if old_target:
+                    target_roles = [old_target]
+            if target_roles and not self._stored_target_roles(flow_record, role):
+                self.state.add_flow_target_role(job.record_id, job.application_url, role, target_roles[-1])
             token = self.state.encrypt_task_contact(contact)
             task = ApplicationTask(uuid.uuid4().hex, job, role, contact_token=token,
+                                   target_role=target_roles[-1] if target_roles else "",
+                                   target_roles=target_roles, target_role_descriptions=target_role_descriptions,
                                    flow_source_url=cached["source_url"] if cached else "",
                                    flow_source_type=cached["source_type"] if cached else "",
                                    application_flow=cached["flow"] if cached else {},
                                    flow_context={"links": cached.get("links", []),
                                                  "document_candidate": cached.get("document_candidate")} if cached else {},
-                                   _on_change=self.state.save_task, _role_ranker=self.role_ranker)
+                                   _on_change=self.state.save_task, _role_ranker=self.role_ranker,
+                                   _role_shortlister=self.role_shortlister,
+                                   _on_flow_change=lambda source, source_type, flow, context:
+                                       self.state.save_application_flow(job.record_id, job.application_url,
+                                                                        source, source_type, flow, context),
+                                   _on_target_role_change=lambda title, description:
+                                       self.state.add_flow_target_role(job.record_id, job.application_url, role, title, description))
             task.add_event("user_action", "开始自动投递", f"投递岗位：{role}")
             self._tasks[task.task_id] = task
         thread = threading.Thread(
@@ -302,9 +392,22 @@ class ApplicationTaskManager:
     @staticmethod
     def _public_snapshot(saved: dict[str, Any]) -> dict[str, str]:
         return {key: saved[key] for key in (
-            "task_id", "record_id", "company", "role", "opened_role", "flow_source_url", "flow_source_type",
+            "task_id", "record_id", "company", "role", "opened_role", "target_role", "target_roles", "target_role_descriptions", "flow_source_url", "flow_source_type",
             "application_flow", "events", "documents", "status", "current_step", "message"
         ) if key in saved}
+
+    @staticmethod
+    def _stored_target_roles(flow_record: dict[str, Any] | None, role: str) -> list[str]:
+        roles = (flow_record or {}).get("target_roles") or {}
+        values = roles.get(role, []) if isinstance(roles, dict) else []
+        return [value for value in values if isinstance(value, str) and value] if isinstance(values, list) else []
+
+    @staticmethod
+    def _stored_target_role_descriptions(flow_record: dict[str, Any] | None, role: str) -> dict[str, str]:
+        descriptions = (flow_record or {}).get("target_role_descriptions") or {}
+        values = descriptions.get(role, {}) if isinstance(descriptions, dict) else {}
+        return {title: text for title, text in values.items()
+                if isinstance(title, str) and isinstance(text, str)} if isinstance(values, dict) else {}
 
     @staticmethod
     def _cached_flow(saved: dict[str, Any], job: Job) -> dict[str, Any] | None:
@@ -342,10 +445,18 @@ class ApplicationTaskManager:
         token = saved.get("contact_token")
         contact = self.state.decrypt_task_contact(token) if token else self.state.get_candidate_info()
         site = self.site_loader(job.application_url) if self.site_loader else None
+        flow_record = self.state.get_application_flow(job.record_id, job.application_url)
+        target_roles = saved.get("target_roles") or self._stored_target_roles(flow_record, saved["role"])
+        target_role_descriptions = saved.get("target_role_descriptions") or self._stored_target_role_descriptions(flow_record, saved["role"])
+        target_role = saved.get("target_role") or saved.get("opened_role", "")
+        if target_role and target_role not in target_roles:
+            target_roles = [*target_roles, target_role]
         task = ApplicationTask(
             saved["task_id"], job, saved["role"], status="waiting_user",
             message="服务已重启。请先在招聘网站核对是否已提交；未提交再继续，已提交请标记为已投递。",
             current_step="recovery_check", opened_role=saved.get("opened_role", ""),
+            target_role=target_role, target_roles=target_roles,
+            target_role_descriptions=target_role_descriptions,
             flow_source_url=saved.get("flow_source_url", ""),
             flow_source_type=saved.get("flow_source_type", ""),
             application_flow=saved.get("application_flow") or {},
@@ -355,7 +466,13 @@ class ApplicationTaskManager:
             document_url=saved.get("document_url") or "",
             contact_token=token or self.state.encrypt_task_contact(contact),
             _on_change=self.state.save_task,
+            _on_flow_change=lambda source, source_type, flow, context:
+                self.state.save_application_flow(job.record_id, job.application_url,
+                                                 source, source_type, flow, context),
+            _on_target_role_change=lambda title, description:
+                self.state.add_flow_target_role(job.record_id, job.application_url, saved["role"], title, description),
             _role_ranker=self.role_ranker,
+            _role_shortlister=self.role_shortlister,
         )
         with self._lock:
             existing = self._tasks.get(task.task_id)
@@ -510,7 +627,11 @@ class ApplicationTaskManager:
                 parsed_flow.update(parse_flow())
                 return parsed_flow
 
-            result = build_auto_apply_graph(task.check_cancelled, parse_and_remember, apply).invoke({})["result"]
+            try:
+                result = build_auto_apply_graph(task.check_cancelled, parse_and_remember, apply).invoke({})["result"]
+            except NoSuitableRole as exc:
+                task.mark_unsuitable(self.state, str(exc))
+                return
             status = result["status"]
             task.update(status, result.get("detail") or {
                 "submitted": "投递成功，已记录到本地台账",
@@ -539,6 +660,9 @@ def run_application(
         task.job, task.role, contact, site, state, browser_profile,
         check_cancelled=task.check_cancelled,
         pause_for_upload=task.pause,
+        rank_roles=task.rank_roles,
+        saved_roles=task.target_roles,
+        on_role_selected=task.set_opened_role,
     )
 
 
@@ -558,6 +682,35 @@ def _select_option(page: Any, placeholder: str, value: str, task: ApplicationTas
                 option.click()
                 return
         task.pause(f"请在招聘网站选择“{value}”，完成后点继续")
+
+
+def _select_hospital_role(page: Any, task: ApplicationTask) -> str:
+    control = page.get_by_placeholder("请选择岗位名称")
+    while True:
+        task.check_cancelled()
+        if _visible(control) and control.count() == 1:
+            control.click()
+            options = page.get_by_role("option")
+            try:
+                options.first.wait_for(state="visible", timeout=5000)
+            except Exception:
+                task.check_cancelled()
+            else:
+                try:
+                    match = match_role(role_options(options), task.role, task.target_roles, task.rank_roles)
+                except NoSuitableRole:
+                    raise
+                except (ValueError, ModelError):
+                    match = None
+                if match is not None:
+                    candidate, _ = match
+                    candidate["locator"].click()
+                    return candidate["title"]
+        task.pause(f"未能自动匹配“{task.role}”岗位。请在报名表中选择并确认岗位，完成后点继续")
+        if _visible(control) and control.count() == 1:
+            chosen = control.input_value().strip()
+            if chosen:
+                return chosen
 
 
 def _open_hospital_form(page: Any, job: Job, task: ApplicationTask) -> None:
@@ -626,7 +779,12 @@ def run_hospital(
 
             page.get_by_role("tab", name="考生报名").click()
             _select_option(page, "请选择招聘单位", job.company, task)
-            _select_option(page, "请选择岗位名称", role, task)
+            task.set_step("rank_roles", "正在匹配报名表中的可选岗位")
+            role = _select_hospital_role(page, task)
+            task.set_opened_role(role)
+            if any(item.application_id.startswith(f"{job.record_id}:") and item.role == role
+                   and item.status == "已投递" for item in state.list_applications()):
+                return {"status": "already_submitted"}
             _fill_contact(page, contact)
 
             upload = page.locator("input[type=file]")

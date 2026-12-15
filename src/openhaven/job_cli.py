@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
 from .job_apply import SiteConfig, apply_job
 from .candidate_info import normalize_contact_overrides
 from .lark_jobs import DEFAULT_BASE_URL, LarkJobs
+from .llm import OpenAICompatibleClient
+from .role_selection import NoSuitableRole, choose_role
 from .storage import open_state_store
 
 
@@ -39,18 +42,31 @@ def main(argv: list[str]) -> int:
             output = {"jobs": [job.to_dict() for job in jobs], "has_more": has_more}
         else:
             state = open_state_store(args.state)
-            contact = state.get_candidate_info()
+            profile = state.get_candidate_info()
+            contact = dict(profile)
             if args.contact:
                 contact.update(normalize_contact_overrides(json.loads(Path(args.contact).read_text(encoding="utf-8"))))
-            output = apply_job(
-                job=source.get_job(args.record_id),
-                role=args.role,
-                contact=contact,
-                site=SiteConfig.from_file(args.site_config),
-                state=state,
-                browser_profile=args.browser_profile,
-                pause_for_login=args.pause_for_login,
-            )
+            api_key = os.getenv("HEYROUTE_API_KEY", "").strip()
+            llm = OpenAICompatibleClient(
+                endpoint=os.getenv("OPENHAVEN_LLM_ENDPOINT", "https://heyroute.net/v1/chat/completions"),
+                api_key=api_key, model=os.getenv("OPENHAVEN_LLM_MODEL", "gpt-6.1-sol"), json_mode=False,
+            ) if api_key else None
+            job = source.get_job(args.record_id)
+            try:
+                output = apply_job(
+                    job=job,
+                    role=args.role,
+                    contact=contact,
+                    site=SiteConfig.from_file(args.site_config),
+                    state=state,
+                    browser_profile=args.browser_profile,
+                    pause_for_login=args.pause_for_login,
+                    rank_roles=(lambda candidates: choose_role(candidates, profile, llm, requested_role=args.role))
+                    if llm else None,
+                )
+            except NoSuitableRole as exc:
+                state.mark_application_unsuitable(job.record_id, job.company, args.role, job.announcement_url, str(exc))
+                output = {"status": "unsuitable", "company": job.company, "role": args.role, "detail": str(exc)}
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
     except (OSError, ValueError, KeyError, RuntimeError, json.JSONDecodeError) as exc:

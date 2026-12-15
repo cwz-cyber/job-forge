@@ -49,6 +49,15 @@ class ProfileCipher:
         data = json.dumps(value, ensure_ascii=False).encode("utf-8")
         return self._fernet.encrypt(data).decode("ascii")
 
+    def encrypt_bytes(self, value: bytes) -> bytes:
+        return self._fernet.encrypt(value)
+
+    def decrypt_bytes(self, value: bytes) -> bytes:
+        try:
+            return self._fernet.decrypt(value)
+        except self._invalid_token as exc:
+            raise ValueError("基本简历无法解密，请检查加密密钥") from exc
+
     def decrypt_fields(self, token: str) -> dict[str, str]:
         try:
             value = json.loads(self._fernet.decrypt(token.encode("ascii")))

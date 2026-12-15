@@ -27,6 +27,41 @@ class JsonStateStoreTests(unittest.TestCase):
             self.assertEqual(store.latest_task_for_record("rec1")["application_flow"]["method"], "邮箱投递")
             self.assertIsNone(store.latest_task_for_record("missing"))
 
+    def test_target_role_is_scoped_to_record_role_and_link(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = JsonStateStore(Path(directory) / "state.json")
+            store.save_task({"task_id": "a" * 32, "record_id": "rec1", "role": "软件类",
+                             "status": "failed", "target_role": "软件研发工程师",
+                             "job": {"application_url": "https://jobs.example/apply"}})
+            store.save_task({"task_id": "b" * 32, "record_id": "rec1", "role": "软件类",
+                             "status": "failed", "job": {"application_url": "https://jobs.example/apply"}})
+            self.assertEqual(store.latest_target_role_for_record(
+                "rec1", "软件类", "https://jobs.example/apply"), "软件研发工程师")
+            self.assertEqual(store.latest_target_role_for_record(
+                "rec1", "硬件类", "https://jobs.example/apply"), "")
+            self.assertEqual(store.latest_target_role_for_record(
+                "rec1", "软件类", "https://jobs.example/new"), "")
+
+    def test_application_flow_keeps_multiple_target_roles(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            store = JsonStateStore(path)
+            url = "https://jobs.example/apply"
+            store.save_application_flow("rec1", url, "https://jobs.example/notice",
+                                        "announcement", {"method": "网上报名"}, {"links": []})
+            store.add_flow_target_role("rec1", url, "软件类", "软件研发工程师")
+            store.add_flow_target_role("rec1", url, "软件类", "算法工程师")
+            store.add_flow_target_role("rec1", url, "硬件类", "硬件测试工程师")
+            store.save_application_flow("rec1", url, url, "application",
+                                        {"method": "在线申请"}, {"links": []})
+            saved = JsonStateStore(path).get_application_flow("rec1", url)
+            self.assertEqual(saved["application_flow"]["method"], "在线申请")
+            self.assertEqual(saved["target_roles"], {
+                "软件类": ["软件研发工程师", "算法工程师"],
+                "硬件类": ["硬件测试工程师"],
+            })
+            self.assertIsNone(store.get_application_flow("rec1", "https://jobs.example/other"))
+
     def test_candidate_info_is_saved_and_validated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = JsonStateStore(Path(directory) / "state.json")
@@ -110,6 +145,52 @@ class JsonStateStoreTests(unittest.TestCase):
 
 
 class PostgresStateStoreTests(unittest.TestCase):
+    def test_flow_record_preserves_multiple_roles(self) -> None:
+        rows = {}
+
+        class Cursor:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def execute(self, query, params):
+                key = params[:2]
+                if query.startswith("SELECT data FROM application_flows"):
+                    self.row = (json.loads(json.dumps(rows[key])),) if key in rows else None
+                else:
+                    value = json.loads(json.dumps(params[2].obj))
+                    if "jsonb_build_object('target_roles'" in query and key in rows:
+                        value["target_roles"] = rows[key].get("target_roles", {})
+                    rows[key] = value
+
+            def fetchone(self):
+                return self.row
+
+        class Connection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def cursor(self):
+                return Cursor()
+
+        store = PostgresStateStore.__new__(PostgresStateStore)
+        store._psycopg = types.SimpleNamespace(connect=lambda _: Connection())
+        store.database_url = "test"
+        url = "https://jobs.example/apply"
+        store.save_application_flow("rec1", url, "https://jobs.example/notice",
+                                    "announcement", {"method": "网上报名"}, {})
+        store.add_flow_target_role("rec1", url, "软件类", "软件研发工程师")
+        store.add_flow_target_role("rec1", url, "软件类", "算法工程师")
+        store.save_application_flow("rec1", url, url, "application", {"method": "在线申请"}, {})
+        saved = store.get_application_flow("rec1", url)
+        self.assertEqual(saved["application_flow"]["method"], "在线申请")
+        self.assertEqual(saved["target_roles"]["软件类"], ["软件研发工程师", "算法工程师"])
+
     def test_candidate_info_uses_dedicated_table_and_migrates_old_state(self) -> None:
         statements = []
         encrypted = None
@@ -161,6 +242,7 @@ class PostgresStateStoreTests(unittest.TestCase):
         self.assertEqual(saved["name"], "李四")
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS candidate_info" in query for query, _ in statements))
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS openhaven_users" in query for query, _ in statements))
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS application_flows" in query for query, _ in statements))
         self.assertTrue(any("REFERENCES openhaven_users(id)" in query for query, _ in statements))
         self.assertTrue(any("WHERE user_id = %s" in query and params for query, params in statements))
         self.assertTrue(any("DROP COLUMN IF EXISTS name" in query for query, _ in statements))

@@ -92,6 +92,13 @@
 @media(max-width:700px){.qr-gateway{align-items:flex-start;flex-direction:column}.qr-gateway img{max-width:100%}}
 .wechat-flow{margin:0 0 24px;padding:16px 18px;border:1px solid #dce8fa;border-radius:10px;background:#f7faff;color:#34445d;font-size:13px;line-height:1.7}.wechat-flow ol{margin:12px 0 0;padding-left:20px}.wechat-flow li+li{margin-top:8px}.wechat-flow li small{display:block;margin-top:3px;color:#7c8ba2;font-size:11px}.wechat-flow .jobs-warning{margin:14px 0 0}
 .application-flow-result{margin:20px 0 0;padding:16px 18px;border:1px solid #dce8fa;border-radius:10px;background:#f7faff;color:#34445d;font-size:13px;line-height:1.7}.application-flow-heading{display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}.application-flow-heading span,.application-flow-result li small{color:#7c8ba2;font-size:11px}.application-flow-result p{margin:10px 0 0}.application-flow-result ol{margin:12px 0 0;padding-left:20px}.application-flow-result li+li{margin-top:8px}.application-flow-result li small{display:block;margin-top:3px}.application-flow-result .jobs-warning{margin-top:14px}
+.resume-optimize-form{display:grid;gap:12px;margin-top:14px}.resume-optimize-form label{display:grid;gap:5px;font-weight:700}.resume-optimize-form input,.resume-optimize-form textarea{width:100%;box-sizing:border-box;border:1px solid #dce5f2;border-radius:8px;padding:9px 11px;background:#fff;color:#273951;font:inherit;font-weight:400}.resume-optimize-form .el-button{justify-self:start}
+.resume-heading{align-items:center}
+.resume-heading .el-button span{color:inherit;font-size:inherit}
+.resume-result-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin-top:16px}
+.resume-result-actions .el-button{margin-left:0}
+.settings-resume-photo{display:flex;align-items:center;gap:12px}
+.settings-resume-photo img{max-width:64px;max-height:80px}
 @media(max-width:700px){.wechat-read-form{flex-wrap:wrap}.wechat-read-form input{flex-basis:100%}}
 
 .settings-workspace{display:grid;grid-template-columns:236px minmax(0,1fr);height:100%;min-height:100%;background:#fff}
@@ -105,7 +112,8 @@
 .career-plan-profile input[type=file]{height:auto;padding:10px 13px}.career-plan-profile p{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
 @media(max-width:700px){.settings-workspace{grid-template-columns:1fr;grid-template-rows:62px 1fr}.settings-workspace .jobs-sidebar{flex-direction:row;align-items:center;justify-content:space-between;padding:0 18px;border-right:0;border-bottom:1px solid #e8edf4}.settings-workspace .jobs-brand{margin:0;font-size:18px}.settings-workspace .jobs-sidebar-caption{display:none}.settings-workspace .jobs-side-nav{display:flex;width:auto}.settings-workspace .jobs-side-nav a{min-height:36px;padding:0 10px;font-size:12px}.settings-workspace .jobs-side-nav a span{display:inline}.settings-heading{min-height:70px;padding:15px 22px}.settings-body{margin:30px auto}}
 
-.detail-status-control{display:flex;align-items:end;flex-wrap:wrap;gap:12px;margin-top:26px}.detail-status-control label{display:grid;gap:7px;flex:1;min-width:230px;color:#596981;font-size:12px;font-weight:700}.detail-status-control select{width:100%;height:39px;border:1px solid #dce5f2;border-radius:8px;padding:0 11px;background:#fff;color:#273951;font:inherit;font-weight:400}.detail-status{padding:10px 12px;border-radius:8px;background:#f1f4f8;color:#75849a;font-size:12px;font-weight:700}.detail-status.submitted{background:#edf9f2;color:#247850}.detail-status-control .el-button{height:39px}.detail-status-control+.jobs-note{margin:12px 0 0}.detail-status-control~.apply-form{margin-top:22px}.apply-form label:first-child:not(:has(input[type=file])){grid-column:auto}
+.apply-form label:first-child:not(:has(input[type=file])){grid-column:auto}
 
 .jobs-status-filter{display:flex;align-items:center;gap:10px;padding:0 22px 11px;color:#66758d;font-size:11px;font-weight:700}.jobs-status-filter select{flex:1;min-width:0;height:34px;border:1px solid #dce5f2;border-radius:8px;padding:0 9px;background:#fff;color:#34445d;font:inherit;font-weight:500}.job-application-status{flex:none;font-size:10px;font-weight:800}.job-application-status.not_submitted{color:#9c7b46}.job-application-status.partial{color:#3b75cf}.job-application-status.submitted{color:#268766}.job-apply-mode{display:block;color:#91a0b5}.jobs-status-filter+.jobs-search-hint{padding-bottom:11px}
+.job-application-status.unsuitable{color:#85506b}.job-card-status.unsuitable{background:#f7edf3;color:#85506b}
 @media(max-width:700px){.jobs-status-filter{padding:0 17px 10px}}

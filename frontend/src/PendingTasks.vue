@@ -96,7 +96,7 @@ onUnmounted(() => clearInterval(refreshTimer))
           <div class="pending-card-heading"><div><strong>{{ task.company }}</strong><span>{{ task.opened_role || task.role }}</span></div><span class="pending-badge">待用户操作</span></div>
           <p>{{ task.message }}</p>
           <div class="pending-card-actions">
-            <el-button v-if="task.current_step !== 'document_link'" type="primary" :loading="busyId === task.task_id" :disabled="!!busyId" @click="taskAction(task, 'resume')">{{ task.current_step === 'recovery_check' ? '已确认未投递，继续自动投递' : '我已完成，继续自动投递' }}</el-button>
+            <el-button v-if="!['document_link', 'wechat_login'].includes(task.current_step)" type="primary" :loading="busyId === task.task_id" :disabled="!!busyId" @click="taskAction(task, 'resume')">{{ task.current_step === 'recovery_check' ? '已确认未投递，继续自动投递' : '我已完成，继续自动投递' }}</el-button>
             <el-button v-if="task.current_step === 'recovery_check'" :disabled="!!busyId" @click="markSubmitted(task)">已提交，记录结果</el-button>
             <el-button :disabled="!!busyId" @click="taskAction(task, 'cancel')">取消任务</el-button>
             <a :href="jobHref(task)">查看岗位详情 →</a>

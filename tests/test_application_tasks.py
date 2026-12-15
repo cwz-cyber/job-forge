@@ -11,10 +11,62 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from openhaven.application_tasks import ApplicationTaskManager, run_application  # noqa: E402
 from openhaven.lark_jobs import Job  # noqa: E402
+from openhaven.role_selection import NoSuitableRole  # noqa: E402
 from openhaven.storage import ApplicationRecord, JsonStateStore  # noqa: E402
 
 
 class ApplicationTaskTests(unittest.TestCase):
+    def test_wechat_login_resumes_when_browser_reports_login_success(self) -> None:
+        detected = threading.Event()
+        waiting = threading.Event()
+        finished = threading.Event()
+
+        def runner(task, *_):
+            def ready():
+                waiting.set()
+                return detected.is_set()
+
+            task.pause("请用微信扫码", step="wechat_login", resume_when=ready)
+            finished.set()
+            return {"status": "unverified"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = JsonStateStore(root / "state.json")
+            manager = ApplicationTaskManager(state, root / "browser", runner=runner)
+            job = Job("rec123", "示例公司", "运维岗", "https://jobs.example/apply", None, "", "", (), ())
+            task_id = manager.start(job, job.roles, {}, None)["task_id"]
+            self.assertTrue(waiting.wait(3))
+            self.assertEqual(manager.get(task_id)["current_step"], "wechat_login")
+            self.assertFalse(finished.is_set())
+            detected.set()
+            self.assertTrue(finished.wait(3))
+            self.assertIn("已检测到登录成功，正在继续投递", [event["content"] for event in manager.get(task_id)["events"]])
+
+    def test_unsuitable_finishes_task_and_preserves_reason_after_restart(self) -> None:
+        def reject(*_):
+            raise NoSuitableRole("缺少软考中级证书")
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            state = JsonStateStore(root / "state.json")
+            manager = ApplicationTaskManager(state, root / "browser", runner=reject)
+            job = Job("rec123", "示例公司", "系统安全岗", "https://jobs.example/apply", None, "", "", (), ())
+            task_id = manager.start(job, job.roles, {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(task_id)["current_step"] == "finished":
+                    break
+                time.sleep(0.01)
+            reloaded = ApplicationTaskManager(JsonStateStore(state.path), root / "browser")
+            task = reloaded.get(task_id)
+            self.assertEqual(task["status"], "unsuitable")
+            self.assertEqual(task["message"], "缺少软考中级证书")
+            self.assertEqual(task["events"][-1]["title"], "不合适")
+            self.assertEqual(reloaded.list_active(), [])
+            record, = state.list_applications()
+            self.assertEqual((record.application_id, record.status, record.notes),
+                             ("rec123:系统安全岗", "不合适", "缺少软考中级证书"))
+
     def test_task_events_are_returned_and_persisted(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             state = JsonStateStore(Path(directory) / "state.json")
@@ -42,6 +94,7 @@ class ApplicationTaskTests(unittest.TestCase):
             calls.append("apply")
             self.assertEqual(task.snapshot()["application_flow"]["method"], "网上报名")
             self.assertEqual(task.job.application_url, "https://jobs.example/apply")
+            task.set_target_role("软件研发工程师", "任职要求：系统设计\n专业要求：计算机类")
             return {"status": "unverified"}
 
         with tempfile.TemporaryDirectory() as directory:
@@ -60,6 +113,15 @@ class ApplicationTaskTests(unittest.TestCase):
             self.assertEqual(calls, ["parse", "apply"])
             self.assertEqual(manager.get(task_id)["flow_source_url"], job.announcement_url)
             self.assertEqual(manager.get(task_id)["flow_source_type"], "announcement")
+            self.assertEqual(manager.state.get_application_flow(job.record_id, job.application_url)
+                             ["application_flow"]["method"], "网上报名")
+            self.assertEqual(manager.state.get_application_flow(job.record_id, job.application_url)
+                             ["target_roles"]["工程师"], ["软件研发工程师"])
+            self.assertEqual(manager.get(task_id)["target_role_descriptions"]["软件研发工程师"],
+                             "任职要求：系统设计\n专业要求：计算机类")
+            self.assertEqual(manager.state.get_application_flow(job.record_id, job.application_url)
+                             ["target_role_descriptions"]["工程师"]["软件研发工程师"],
+                             "任职要求：系统设计\n专业要求：计算机类")
 
     def test_restart_reuses_saved_flow_without_reading_page(self) -> None:
         calls = []
@@ -73,6 +135,7 @@ class ApplicationTaskTests(unittest.TestCase):
                 "message": "请确认岗位", "job": job.to_dict(),
                 "contact_token": state.encrypt_task_contact({}),
                 "flow_source_url": job.announcement_url, "flow_source_type": "announcement",
+                "target_role": "软件研发工程师",
                 "application_flow": {"method": "网上报名", "steps": [], "note": ""},
                 "flow_context": {"links": [{"text": "入口", "url": job.application_url}]},
             })
@@ -82,6 +145,7 @@ class ApplicationTaskTests(unittest.TestCase):
                 flow_parser=lambda _: calls.append("parse") or {},
             )
             self.assertEqual(manager.get("a" * 32)["current_step"], "recovery_check")
+            self.assertEqual(manager.get("a" * 32)["target_role"], "软件研发工程师")
             manager.resume("a" * 32)
             for _ in range(100):
                 if manager.get("a" * 32)["status"] == "unverified":
@@ -90,6 +154,60 @@ class ApplicationTaskTests(unittest.TestCase):
             self.assertEqual(calls, ["apply"])
             self.assertTrue(any(event["title"] == "沿用已解析投递流程"
                                 for event in manager.get("a" * 32)["events"]))
+
+    def test_new_task_reuses_saved_target_role_for_same_record(self) -> None:
+        from openhaven.application_tasks import ApplicationTask
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            job = Job("rec123", "示例公司", "计算机软件类", "https://jobs.example/apply",
+                      None, "", "", (), ())
+            previous = ApplicationTask("old-task", job, "计算机软件类", status="failed",
+                                       _on_change=state.save_task)
+            previous.set_target_role("软件研发工程师")
+            state.save_task({"task_id": "later-task", "record_id": job.record_id,
+                             "role": "计算机软件类", "status": "failed", "job": job.to_dict()})
+            seen = []
+            manager = ApplicationTaskManager(
+                state, Path(directory) / "browser",
+                runner=lambda task, *_: seen.append(task.target_role) or {"status": "unverified"},
+            )
+            task_id = manager.start(job, "计算机软件类", {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(task_id)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(task_id)["target_role"], "软件研发工程师")
+            self.assertEqual(state.load_task(task_id)["target_role"], "软件研发工程师")
+            self.assertEqual(seen, ["软件研发工程师"])
+            self.assertEqual(state.get_application_flow(job.record_id, job.application_url)
+                             ["target_roles"]["计算机软件类"], ["软件研发工程师"])
+
+    def test_new_task_loads_multiple_roles_from_saved_application_flow(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            job = Job("rec123", "示例公司", "计算机软件类", "https://jobs.example/apply",
+                      "https://jobs.example/notice", "", "", (), ())
+            state.save_application_flow(job.record_id, job.application_url, job.announcement_url,
+                                        "announcement", {"method": "网上报名", "steps": []}, {})
+            state.add_flow_target_role(job.record_id, job.application_url, "计算机软件类", "软件研发工程师")
+            state.add_flow_target_role(job.record_id, job.application_url, "计算机软件类", "算法工程师",
+                                       "任职要求：算法开发\n专业要求：计算机类")
+            seen = []
+            manager = ApplicationTaskManager(
+                JsonStateStore(state.path), Path(directory) / "browser",
+                runner=lambda task, *_: seen.append(task.target_roles.copy()) or {"status": "unverified"},
+                flow_parser=lambda _: self.fail("saved flow should be reused"),
+            )
+            task_id = manager.start(job, "计算机软件类", {}, None)["task_id"]
+            for _ in range(100):
+                if manager.get(task_id)["status"] == "unverified":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(seen, [["软件研发工程师", "算法工程师"]])
+            self.assertEqual(manager.get(task_id)["target_role"], "算法工程师")
+            self.assertEqual(manager.get(task_id)["target_role_descriptions"]["算法工程师"],
+                             "任职要求：算法开发\n专业要求：计算机类")
 
     def test_new_task_reuses_flow_only_when_source_url_matches(self) -> None:
         calls = []

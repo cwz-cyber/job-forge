@@ -18,6 +18,7 @@ from .profile_crypto import ProfileCipher
 
 VALID_APPLICATION_STATUSES = {
     "待投递",
+    "不合适",
     "已投递",
     "初面",
     "二面",
@@ -26,7 +27,7 @@ VALID_APPLICATION_STATUSES = {
 }
 TASK_STATUSES = {
     "queued", "running", "waiting_user", "submitted",
-    "already_submitted", "unverified", "failed", "cancelled",
+    "already_submitted", "unverified", "failed", "cancelled", "unsuitable",
 }
 ACTIVE_TASK_STATUSES = {"queued", "running", "waiting_user"}
 
@@ -111,6 +112,29 @@ class JsonStateStore:
             self._write(data)
         return info
 
+    def _resume_file_path(self) -> Path:
+        return self._profile_key_path.parent / "resumes" / f"{self.user_id}.enc"
+
+    def save_resume_file(self, data: bytes) -> None:
+        path = self._resume_file_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, temporary = tempfile.mkstemp(prefix=".resume-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(self._profile_cipher().encrypt_bytes(data))
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+
+    def load_resume_file(self) -> bytes | None:
+        path = self._resume_file_path()
+        return self._profile_cipher(False).decrypt_bytes(path.read_bytes()) if path.exists() else None
+
+    def remove_resume_file(self) -> None:
+        self._resume_file_path().unlink(missing_ok=True)
+
     def get_confirmed_context(self, application_id: str | None) -> dict[str, Any]:
         if not application_id:
             return {}
@@ -128,6 +152,21 @@ class JsonStateStore:
         with self._lock:
             data = self._read()
             data.setdefault("applications", {})[record.application_id] = asdict(record)
+            self._write(data)
+
+    def mark_application_unsuitable(self, record_id: str, company: str, role: str,
+                                    jd_link: str | None, reason: str) -> None:
+        application_id = f"{record_id}:{role}"
+        with self._lock:
+            data = self._read()
+            records = data.setdefault("applications", {})
+            previous = records.get(application_id)
+            if previous and previous["status"] not in {"待投递", "不合适"}:
+                return
+            records[application_id] = asdict(ApplicationRecord(
+                application_id, company, role, jd_link, date.today().isoformat(),
+                None, "", "不合适", reason,
+            ))
             self._write(data)
 
     def list_applications(self) -> list[ApplicationRecord]:
@@ -150,6 +189,41 @@ class JsonStateStore:
         tasks = self._read().get("tasks", {}).values()
         return next((dict(task) for task in reversed(list(tasks))
                      if task.get("record_id") == record_id), None)
+
+    def latest_target_role_for_record(self, record_id: str, role: str, application_url: str) -> str:
+        tasks = self._read().get("tasks", {}).values()
+        return next((task["target_role"] for task in reversed(list(tasks))
+                     if task.get("record_id") == record_id and task.get("role") == role
+                     and (task.get("job") or {}).get("application_url") == application_url
+                     and isinstance(task.get("target_role"), str) and task["target_role"]), "")
+
+    def get_application_flow(self, record_id: str, application_url: str) -> dict[str, Any] | None:
+        value = self._read().get("application_flows", {}).get(record_id, {}).get(application_url)
+        return dict(value) if value else None
+
+    def save_application_flow(self, record_id: str, application_url: str, source_url: str,
+                              source_type: str, flow: dict[str, Any], context: dict[str, Any]) -> None:
+        with self._lock:
+            data = self._read()
+            saved = data.setdefault("application_flows", {}).setdefault(record_id, {}).setdefault(
+                application_url, {"target_roles": {}})
+            saved.update(flow_source_url=source_url, flow_source_type=source_type,
+                         application_flow=flow, flow_context=context)
+            self._write(data)
+
+    def add_flow_target_role(self, record_id: str, application_url: str,
+                             requested_role: str, target_role: str, description: str = "") -> None:
+        with self._lock:
+            data = self._read()
+            saved = data.setdefault("application_flows", {}).setdefault(record_id, {}).setdefault(
+                application_url, {"target_roles": {}})
+            roles = saved.setdefault("target_roles", {}).setdefault(requested_role, [])
+            if target_role in roles:
+                roles.remove(target_role)
+            roles.append(target_role)
+            if description:
+                saved.setdefault("target_role_descriptions", {}).setdefault(requested_role, {})[target_role] = description
+            self._write(data)
 
     def list_active_tasks(self) -> list[dict[str, Any]]:
         return [dict(task) for task in self._read().get("tasks", {}).values()
@@ -322,6 +396,12 @@ class PostgresStateStore(JsonStateStore):
                     "updated_at timestamptz NOT NULL DEFAULT now(), "
                     "finished_at timestamptz)"
                 )
+                cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS application_flows ("
+                    "record_id text NOT NULL, application_url text NOT NULL, data jsonb NOT NULL, "
+                    "updated_at timestamptz NOT NULL DEFAULT now(), "
+                    "PRIMARY KEY (record_id, application_url))"
+                )
                 cursor.execute("SELECT to_regclass('application_tasks'), to_regclass('article_read_tasks')")
                 application_table, article_table = cursor.fetchone()
                 if application_table:
@@ -402,6 +482,72 @@ class PostgresStateStore(JsonStateStore):
                 )
                 row = cursor.fetchone()
         return row[0] if row else None
+
+    def latest_target_role_for_record(self, record_id: str, role: str, application_url: str) -> str:
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT data->>'target_role' FROM async_tasks WHERE task_type = 'application' "
+                    "AND data->>'record_id' = %s AND data->>'role' = %s "
+                    "AND data->'job'->>'application_url' = %s "
+                    "AND COALESCE(data->>'target_role', '') <> '' "
+                    "ORDER BY created_at DESC LIMIT 1",
+                    (record_id, role, application_url),
+                )
+                row = cursor.fetchone()
+        return row[0] if row else ""
+
+    def get_application_flow(self, record_id: str, application_url: str) -> dict[str, Any] | None:
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT data FROM application_flows WHERE record_id = %s AND application_url = %s",
+                    (record_id, application_url),
+                )
+                row = cursor.fetchone()
+        return row[0] if row else None
+
+    def save_application_flow(self, record_id: str, application_url: str, source_url: str,
+                              source_type: str, flow: dict[str, Any], context: dict[str, Any]) -> None:
+        from psycopg.types.json import Jsonb
+
+        data = {"flow_source_url": source_url, "flow_source_type": source_type,
+                "application_flow": flow, "flow_context": context}
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "INSERT INTO application_flows (record_id, application_url, data) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (record_id, application_url) DO UPDATE SET "
+                    "data = EXCLUDED.data || jsonb_build_object("
+                    "'target_roles', COALESCE(application_flows.data->'target_roles', '{}'::jsonb), "
+                    "'target_role_descriptions', COALESCE(application_flows.data->'target_role_descriptions', '{}'::jsonb)), "
+                    "updated_at = now()",
+                    (record_id, application_url, Jsonb(data)),
+                )
+
+    def add_flow_target_role(self, record_id: str, application_url: str,
+                             requested_role: str, target_role: str, description: str = "") -> None:
+        from psycopg.types.json import Jsonb
+
+        with self._psycopg.connect(self.database_url) as connection:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT data FROM application_flows WHERE record_id = %s AND application_url = %s FOR UPDATE",
+                    (record_id, application_url),
+                )
+                row = cursor.fetchone()
+                data = row[0] if row else {}
+                roles = data.setdefault("target_roles", {}).setdefault(requested_role, [])
+                if target_role in roles:
+                    roles.remove(target_role)
+                roles.append(target_role)
+                if description:
+                    data.setdefault("target_role_descriptions", {}).setdefault(requested_role, {})[target_role] = description
+                cursor.execute(
+                    "INSERT INTO application_flows (record_id, application_url, data) VALUES (%s, %s, %s) "
+                    "ON CONFLICT (record_id, application_url) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+                    (record_id, application_url, Jsonb(data)),
+                )
 
     def list_active_tasks(self) -> list[dict[str, Any]]:
         with self._psycopg.connect(self.database_url) as connection:

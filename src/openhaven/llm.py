@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Protocol
 
+from .prompt_config import IMAGE_LABEL, JSON_SCHEMA_PREFIX
 from .prompts import PromptPackage
 
 
@@ -50,12 +51,12 @@ class OpenAICompatibleClient:
         self, prompt: PromptPackage, trace_metadata: dict[str, str] | None = None,
         image_urls: list[str] | None = None, trace_name: str = "extract-application-steps",
     ) -> dict[str, Any]:
-        user_content = prompt.user + "\n\n输出 JSON Schema：\n" + json.dumps(prompt.schema_hint, ensure_ascii=False)
+        user_content = prompt.user + JSON_SCHEMA_PREFIX + json.dumps(prompt.schema_hint, ensure_ascii=False)
         if image_urls:
             user_content = [{"type": "text", "text": user_content}]
             for index, url in enumerate(image_urls, 1):
                 user_content.extend((
-                    {"type": "text", "text": f"图片 {index}"},
+                    {"type": "text", "text": IMAGE_LABEL.format(index=index)},
                     {"type": "image_url", "image_url": {"url": url, "detail": "high"}},
                 ))
         payload = {
@@ -92,7 +93,7 @@ class OpenAICompatibleClient:
         if self.on_event:
             visible_messages = [
                 f"系统提示词：\n{prompt.system}",
-                f"用户提示词：\n{prompt.user}\n\n输出 JSON Schema：\n{json.dumps(prompt.schema_hint, ensure_ascii=False)}",
+                f"用户提示词：\n{prompt.user}{JSON_SCHEMA_PREFIX}{json.dumps(prompt.schema_hint, ensure_ascii=False)}",
             ]
             if image_urls:
                 visible_messages.append(f"附带 {len(image_urls)} 张图片（图片内容不以文本显示）")

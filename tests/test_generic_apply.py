@@ -13,11 +13,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from openhaven.generic_apply import _active_page, _opened_role, _recent_form_visit, _restore_tupu_draft, _try_saved_login, run_generic  # noqa: E402
 from openhaven.lark_jobs import Job  # noqa: E402
+from openhaven.llm import ModelError  # noqa: E402
+from openhaven.role_selection import NoSuitableRole, RoleMatchUncertain  # noqa: E402
 from openhaven.storage import JsonStateStore  # noqa: E402
 
 
 class GenericApplyTests(unittest.TestCase):
-    def test_broad_category_selects_grounded_role_before_form(self) -> None:
+    def test_specific_and_broad_roles_are_matched_before_opening_form(self) -> None:
         class StopAfterClick(Exception):
             pass
 
@@ -32,6 +34,9 @@ class GenericApplyTests(unittest.TestCase):
                 return False
 
             def locator(self, selector):
+                return Empty()
+
+            def get_by_label(self, name):
                 return Empty()
 
             def goto(self, url, **kwargs):
@@ -55,34 +60,92 @@ class GenericApplyTests(unittest.TestCase):
             def __exit__(self, *args):
                 pass
 
-        clicked = []
-        checks = []
-        candidate = {"title": "软件研发工程师", "context": "负责智能体平台开发",
-                     "locator": types.SimpleNamespace(click=lambda: clicked.append(True))}
         fake = types.ModuleType("playwright.sync_api")
         fake.sync_playwright = Context
         job = Job("rec1", "示例公司", "计算机软件类", "https://jobs.example/apply", None, "", "", (), ())
-
-        def check():
-            checks.append(True)
-            if len(checks) > 1:
-                raise StopAfterClick
-
-        task = types.SimpleNamespace(
-            job=job, role="计算机软件类", opened_role="", check_cancelled=check,
-            set_step=lambda *_: None, add_event=lambda *_: None,
-            rank_roles=lambda candidates: {"index": 0, "title": "软件研发工程师",
-                                           "reason": "方向相符", "job_evidence": "智能体平台开发",
-                                           "profile_evidence": "智能体平台开发"},
+        cases = (
+            ("计算机软件类", [], None, True, False),
+            ("计算机科学与技术", [], None, True, False),
+            ("计算机科学与技术", [], ModelError, True, False),
+            ("计算机科学与技术", [], ValueError, True, False),
+            ("计算机科学与技术", [], NoSuitableRole, True, False),
+            ("计算机科学与技术", [], RoleMatchUncertain, True, False),
+            ("计算机科学与技术", [], RoleMatchUncertain, False, False),
+            ("计算机科学与技术", ["软件研发工程师"], None, True, False),
+            ("计算机软件类", ["软件研发工程师", "算法工程师"], None, True, True),
+            ("软件研发工程师", [], None, True, False),
         )
-        with tempfile.TemporaryDirectory() as folder, patch.dict(
-            sys.modules, {"playwright": types.ModuleType("playwright"), "playwright.sync_api": fake}
-        ), patch("openhaven.generic_apply._opened_role", return_value=""), patch(
-            "openhaven.generic_apply.visible_role_candidates", return_value=[candidate]
-        ):
-            with self.assertRaises(StopAfterClick):
-                run_generic(task, {}, JsonStateStore(Path(folder) / "state.json"), Path(folder) / "browser")
-        self.assertEqual(clicked, [True])
+        for requested, saved_candidates, rank_fails, full_details, verified in cases:
+            with self.subTest(requested=requested, cached=saved_candidates, rank_fails=rank_fails, full_details=full_details):
+                clicked, ranked, saved_roles, entry_clicked, paused, shortlisted, inspected = [], [], [], [], [], [], []
+                candidate = {"title": "软件研发工程师", "context": "负责智能体平台开发",
+                             "locator": types.SimpleNamespace(click=lambda: clicked.append(True))}
+                other = {"title": "财务专员", "context": "财务管理"}
+                alternative = {"title": "系统测试工程师", "context": "软件测试"}
+
+                def check():
+                    if clicked and not verified:
+                        raise StopAfterClick
+
+                def open_entry():
+                    entry_clicked.append(True)
+                    raise StopAfterClick
+
+                def pause(message):
+                    paused.append(message)
+                    raise StopAfterClick
+
+                def rank(candidates):
+                    ranked.extend(candidates)
+                    if rank_fails:
+                        raise rank_fails("系统安全岗要求中级软考证书，现有资料只列出计算机二级")
+                    return {"index": 1, "title": "软件研发工程师", "reason": "方向相符"}
+
+                def shortlist(titles):
+                    shortlisted.extend(titles)
+                    return [2, 0]
+
+                def read_details(page, candidates, **kwargs):
+                    inspected.extend(item["title"] for item in candidates)
+                    return [{**item, "description": item["context"], "detail_url": page.url,
+                             "context": "岗位职责：" + item["context"]}
+                            if full_details or item is candidate else {**item, "detail_error": "详情未加载"}
+                            for item in candidates]
+
+                task = types.SimpleNamespace(
+                    job=job, role=requested, opened_role="", pause=pause,
+                    target_roles=saved_candidates,
+                    check_cancelled=check, set_step=lambda *_: None, add_event=lambda *_: None,
+                    rank_roles=rank, shortlist_roles=shortlist,
+                    set_target_role=lambda title, description="": saved_roles.append((title, description)),
+                )
+                with tempfile.TemporaryDirectory() as folder, patch.dict(
+                    sys.modules, {"playwright": types.ModuleType("playwright"), "playwright.sync_api": fake}
+                ), patch("openhaven.generic_apply._opened_role", return_value=""), patch(
+                    "openhaven.generic_apply.visible_role_candidates", return_value=[candidate, other, alternative]
+                ), patch("openhaven.generic_apply.read_role_details", side_effect=read_details
+                ), patch("openhaven.generic_apply._role_visible", return_value=False), patch(
+                    "openhaven.generic_apply._entry", side_effect=lambda *args, **kwargs:
+                    types.SimpleNamespace(click=open_entry) if verified else None
+                ), patch("openhaven.generic_apply.click_role_candidate",
+                         side_effect=lambda *_: clicked.append(True) or verified):
+                    unsuitable = full_details and rank_fails in (NoSuitableRole, RoleMatchUncertain)
+                    with self.assertRaises(NoSuitableRole if unsuitable else StopAfterClick) as outcome:
+                        run_generic(task, {}, JsonStateStore(Path(folder) / "state.json"), Path(folder) / "browser")
+                    if unsuitable:
+                        self.assertIn("中级软考证书", str(outcome.exception))
+                self.assertEqual(clicked, [] if rank_fails else [True])
+                needs_details = not saved_candidates and requested != "软件研发工程师"
+                self.assertEqual(shortlisted, [candidate["title"], other["title"], alternative["title"]] if needs_details else [])
+                self.assertEqual(inspected, [alternative["title"], candidate["title"]] if needs_details else [])
+                self.assertEqual([item["title"] for item in ranked], inspected if full_details else [candidate["title"]])
+                self.assertTrue(all(item["context"].startswith("岗位职责：") for item in ranked))
+                expected = ("软件研发工程师", "负责智能体平台开发" if needs_details else "")
+                self.assertEqual(saved_roles, [] if rank_fails else [expected])
+                self.assertEqual(entry_clicked, [True] if verified else [])
+                self.assertEqual(len(paused), int(bool(rank_fails) and not unsuitable))
+                if not full_details:
+                    self.assertIn("部分候选岗位详情未读取", paused[0])
 
     def test_confirms_tupu_saved_draft_prompt(self) -> None:
         class Page:

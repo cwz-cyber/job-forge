@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -5,9 +6,12 @@ import tempfile
 import threading
 import time
 import unittest
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from docx import Document
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -59,6 +63,46 @@ class JobWebServiceTests(unittest.TestCase):
         self.assertIn("智能体开发", profile["career_plan_text"])
         self.service.remove_career_plan()
         self.assertEqual(self.service.get_candidate_info()["career_plan_text"], "")
+
+    def test_base_resume_stays_in_profile_when_basic_info_is_saved(self) -> None:
+        original = "计算机本科，参与智能体平台开发，负责需求梳理和接口设计。".encode()
+        result = self.service.save_resume("简历.txt", original)
+        self.assertEqual(result["filename"], "简历.txt")
+        self.assertEqual(self.service.state.load_resume_file(), original)
+        self.assertEqual(self.service.base_resume_file(), ("简历.txt", original))
+        self.assertNotIn(original, self.service.state._resume_file_path().read_bytes())
+        self.service.save_candidate_info({"name": "张三"})
+        profile = self.service.get_candidate_info()
+        self.assertEqual(profile["resume_filename"], "简历.txt")
+        self.assertIn("接口设计", profile["resume_text"])
+        self.service.remove_resume()
+        self.assertEqual(self.service.get_candidate_info()["resume_text"], "")
+        self.assertIsNone(self.service.state.load_resume_file())
+        with self.assertRaisesRegex(ValueError, "尚未保存"):
+            self.service.base_resume_file()
+
+    def test_resume_basic_info_comes_from_saved_profile_for_each_role(self) -> None:
+        photo = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jkz0AAAAASUVORK5CYII="
+        fixed = {"name": "张三", "phone": "13800000000", "email": "a@example.com",
+                 "political_status": "群众", "resume_status": "应届毕业生 · 随时到岗",
+                 "resume_website": "https://example.com", "resume_photo": f"data:image/png;base64,{photo}"}
+        self.service.save_candidate_info(fixed.copy())
+        self.assertNotIn(photo, self.service.state.path.read_text())
+        text = "计算机本科，参与智能体平台开发，负责需求梳理和接口设计。"
+        self.service.save_resume("简历.txt", text.encode())
+        answer = {"name": "模型改写的姓名", "role": "模型建议的岗位",
+                  "sections": {"projects": [{"text": "负责接口设计", "source": text}]}}
+        with patch.object(self.service, "_article_llm", return_value=ScriptedLLM([answer, answer])):
+            for role in ("系统设计岗", "售前架构师"):
+                result = self.service.optimize_resume({"role": role, "jd_text": "接口设计"})
+                self.assertEqual(result["role"], role)
+                self.assertEqual({key: result[key] for key in fixed}, fixed)
+                document = Document(BytesIO(base64.b64decode(result["docx_base64"])))
+                details, portrait = document.tables[0].rows[0].cells
+                self.assertIn(f"求职方向：{role}", details.text)
+                self.assertIn("求职状态：应届毕业生 · 随时到岗 | 政治面貌：群众 | https://example.com", details.text)
+                self.assertTrue(portrait.paragraphs[0]._p.xpath(".//w:drawing"))
+                self.assertEqual(document.inline_shapes[0].width.pt, 62)
 
     def test_latest_application_task_exposes_saved_flow(self) -> None:
         self.service.state.save_task({
@@ -136,11 +180,39 @@ class JobWebServiceTests(unittest.TestCase):
         source.return_value.get_jobs.assert_called_once_with(["rec_full", "rec_partial"])
         self.assertIn(1, [call.kwargs["offset"] for call in source.return_value.list_jobs.call_args_list])
 
+    def test_unsuitable_filter_preserves_other_roles_and_submitted_status(self) -> None:
+        mixed = Job("rec_mixed", "示例公司", "系统安全岗、设计师", None, None, "", "", (), ())
+        pending = Job("rec_pending", "待投递公司", "设计师", None, None, "", "", (), ())
+        for job, role in ((self.job, "工程师"), (mixed, "系统安全岗")):
+            self.service.state.mark_application_unsuitable(job.record_id, job.company, role, None, "缺少必需证书")
+        with patch("openhaven.web.LarkJobs") as source:
+            source.return_value.list_jobs.side_effect = lambda *, offset=0, **_: (
+                ([self.job, mixed], True) if offset == 0 else ([pending], False)
+            )
+            source.return_value.get_jobs.return_value = [self.job, mixed]
+            unsuitable = self.service.list_jobs(status="unsuitable")["jobs"]
+            self.assertEqual([row["application_status"] for row in unsuitable], ["unsuitable", "not_submitted"])
+            self.assertEqual(unsuitable[1]["unsuitable_roles"], {"系统安全岗": "缺少必需证书"})
+            self.assertEqual([row["record_id"] for row in self.service.list_jobs(status="not_submitted")["jobs"]],
+                             [pending.record_id])
+            self.assertEqual([row["record_id"] for row in self.service.list_jobs(status="all")["jobs"]],
+                             [self.job.record_id, mixed.record_id])
+            self.assertEqual(self.service.list_jobs(status="submitted")["jobs"], [])
+            source.return_value.get_job.return_value = self.job
+            self.service.mark_submitted({"record_id": self.job.record_id, "role": self.job.roles})
+            self.service.state.mark_application_unsuitable(self.job.record_id, self.job.company, self.job.roles,
+                                                           None, "有更晚的匹配结果")
+            self.assertEqual([row["record_id"] for row in self.service.list_jobs(status="unsuitable")["jobs"]],
+                             [mixed.record_id])
+            self.assertEqual([row["record_id"] for row in self.service.list_jobs(status="submitted")["jobs"]],
+                             [self.job.record_id])
+
     def test_apply_starts_without_resume(self) -> None:
         handled = threading.Event()
 
         def fake_runner(task, contact, site, state, browser_profile):
             self.assertEqual(contact["name"], "张三")
+            self.assertEqual(task.role, "工程师")
             handled.set()
             return {"status": "submitted"}
 
@@ -152,7 +224,7 @@ class JobWebServiceTests(unittest.TestCase):
         with patch("openhaven.web.LarkJobs") as source:
             source.return_value.get_job.return_value = self.job
             result = self.service.apply({
-                "record_id": "rec123", "role": "工程师", "contact": {"name": "张三"},
+                "record_id": "rec123", "contact": {"name": "张三"},
             })
         self.assertTrue(result["task_id"])
         self.assertTrue(handled.wait(2))
@@ -161,6 +233,21 @@ class JobWebServiceTests(unittest.TestCase):
                 break
             time.sleep(0.01)
         self.assertEqual(self.service.get_task(result["task_id"])["status"], "submitted")
+
+    def test_application_without_role_matches_remaining_roles_using_career_plan(self) -> None:
+        job = Job("rec_multi", "示例公司", "已投岗位、设备运维岗、软件开发岗", "https://jobs.example/apply",
+                  None, "", "", (), ())
+        self.service.save_candidate_info({"career_plan_text": "从事软件和数字化产品开发"})
+        llm = ScriptedLLM([{"choices": [1]}])
+        with patch("openhaven.web.LarkJobs") as source, patch.object(self.service, "_article_llm", return_value=llm), \
+                patch.object(self.service.tasks, "start", return_value={"task_id": "f" * 32}) as start:
+            source.return_value.get_job.return_value = job
+            self.service.mark_submitted({"record_id": job.record_id, "role": "已投岗位"})
+            self.service.apply({"record_id": job.record_id})
+        self.assertEqual(start.call_args.args[1], "软件开发岗")
+        prompt = json.loads(llm.prompts[0].user)
+        self.assertEqual([item["title"] for item in prompt["候选岗位"]], ["设备运维岗", "软件开发岗"])
+        self.assertEqual(prompt["职业规划"], "从事软件和数字化产品开发")
 
     def test_unconfigured_flow_parser_stops_before_opening_site(self) -> None:
         opened = threading.Event()

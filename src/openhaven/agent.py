@@ -15,6 +15,7 @@ from .models import (
     Workflow,
 )
 from .policy import GuardrailPolicy, PolicyIssue, PolicyViolation
+from .prompt_config import REPAIR_INSTRUCTION
 from .prompts import PromptPackage, build_prompt_package, jd_to_evidence
 from .storage import ApplicationRecord, JsonStateStore
 
@@ -82,7 +83,7 @@ class OpenHavenAgent:
                     warnings=tuple(str(item) for item in raw.get("warnings", [])),
                 )
             repair_context = {
-                "instruction": "修复以下问题；不得通过删除素材引用或改成分析块来规避事实校验。",
+                "instruction": REPAIR_INSTRUCTION,
                 "issues": [
                     {"code": item.code, "message": item.message, "section": item.section}
                     for item in last_issues
