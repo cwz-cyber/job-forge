@@ -14,6 +14,8 @@ from .job_apply import SiteConfig, apply_job
 from .document_forms import form_link, form_required, prepare_document
 from .generic_apply import _fill_contact, run_generic
 from .llm import ModelError
+from .resume_check import UNVERIFIED_RESUME
+from .resume_upload import attach_reviewed_resume
 from .role_selection import NoSuitableRole, match_role, role_options
 from .lark_jobs import Job
 from .storage import ApplicationRecord, JsonStateStore
@@ -58,6 +60,7 @@ class ApplicationTask:
     _on_target_role_change: Callable[[str, str], None] | None = field(default=None, repr=False)
     _role_ranker: Callable[[ApplicationTask, list[dict[str, str]]], dict[str, Any]] | None = field(default=None, repr=False)
     _role_shortlister: Callable[[ApplicationTask, list[str]], list[int]] | None = field(default=None, repr=False)
+    _resume_optimizer: Callable[..., dict[str, Any]] | None = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _resume: threading.Event = field(default_factory=threading.Event, repr=False)
     _cancelled: bool = field(default=False, repr=False)
@@ -139,6 +142,32 @@ class ApplicationTask:
         if self._role_shortlister is None:
             raise ValueError("岗位初筛模型尚未配置")
         return self._role_shortlister(self, titles)
+
+    def optimize_resume(self, role: str, jd_text: str, *, playwright: Any | None = None) -> dict[str, Any]:
+        if self._resume_optimizer is None:
+            raise ValueError("简历优化工具尚未配置")
+
+        def progress(message: str) -> None:
+            self.check_cancelled()
+            if message:
+                self.set_step("optimize_resume", message)
+
+        result = self._resume_optimizer({"record_id": self.job.record_id, "role": role, "jd_text": jd_text,
+                                         "major_requirement": self.job.major_requirement},
+                                        self.task_id, playwright=playwright, on_progress=progress)
+        self.check_cancelled()
+        report = result.get("quality_check")
+        if report:
+            messages = [check["message"] for check in report["checks"].values()]
+            if report.get("repair_attempts"):
+                messages.insert(0, f'自动返修 {report["repair_attempts"]} 轮')
+            self.add_event("agent", "简历检查", "；".join(messages))
+        return result
+
+    def prepare_application_resume(self, role: str, jd_text: str = "", *, playwright: Any) -> dict[str, Any]:
+        description = jd_text or self.target_role_descriptions.get(role, "")
+        self.set_step("optimize_resume", f"正在查找并检查“{role}”的投递简历")
+        return self.optimize_resume(role, description[:50000], playwright=playwright)
 
     def check_cancelled(self) -> None:
         with self._lock:
@@ -285,6 +314,7 @@ class ApplicationTaskManager:
         flow_parser: Callable[[ApplicationTask], dict[str, Any] | None] | None = None,
         role_ranker: Callable[[ApplicationTask, list[dict[str, str]]], dict[str, Any]] | None = None,
         role_shortlister: Callable[[ApplicationTask, list[str]], list[int]] | None = None,
+        resume_optimizer: Callable[..., dict[str, Any]] | None = None,
     ):
         self.state = state
         self.browser_profile = browser_profile
@@ -294,6 +324,7 @@ class ApplicationTaskManager:
         self.flow_parser = flow_parser
         self.role_ranker = role_ranker
         self.role_shortlister = role_shortlister
+        self.resume_optimizer = resume_optimizer
         self._tasks: dict[str, ApplicationTask] = {}
         self._pending_recovery: dict[str, tuple[dict[str, str], SiteConfig | None]] = {}
         self._lock = threading.Lock()
@@ -359,6 +390,7 @@ class ApplicationTaskManager:
                                                  "document_candidate": cached.get("document_candidate")} if cached else {},
                                    _on_change=self.state.save_task, _role_ranker=self.role_ranker,
                                    _role_shortlister=self.role_shortlister,
+                                   _resume_optimizer=self.resume_optimizer,
                                    _on_flow_change=lambda source, source_type, flow, context:
                                        self.state.save_application_flow(job.record_id, job.application_url,
                                                                         source, source_type, flow, context),
@@ -473,6 +505,7 @@ class ApplicationTaskManager:
                 self.state.add_flow_target_role(job.record_id, job.application_url, saved["role"], title, description),
             _role_ranker=self.role_ranker,
             _role_shortlister=self.role_shortlister,
+            _resume_optimizer=self.resume_optimizer,
         )
         with self._lock:
             existing = self._tasks.get(task.task_id)
@@ -653,7 +686,7 @@ def run_application(
 ) -> dict[str, str]:
     host = urlparse(task.job.application_url or "").hostname
     if host == HOSPITAL_HOST:
-        return run_hospital(task, state, browser_profile, contact)
+        return run_hospital(task, state, browser_profile, contact, require_reviewed_pdf=True)
     if site is None:
         return run_generic(task, contact, state, browser_profile)
     return apply_job(
@@ -663,6 +696,7 @@ def run_application(
         rank_roles=task.rank_roles,
         saved_roles=task.target_roles,
         on_role_selected=task.set_opened_role,
+        prepare_resume=task.prepare_application_resume,
     )
 
 
@@ -748,6 +782,8 @@ def run_hospital(
     state: JsonStateStore,
     browser_profile: str | Path,
     contact: dict[str, Any],
+    *,
+    require_reviewed_pdf: bool = False,
 ) -> dict[str, str]:
     try:
         from playwright.sync_api import sync_playwright
@@ -782,14 +818,43 @@ def run_hospital(
             task.set_step("rank_roles", "正在匹配报名表中的可选岗位")
             role = _select_hospital_role(page, task)
             task.set_opened_role(role)
+            application_id = f"{job.record_id}:{role}"
             if any(item.application_id.startswith(f"{job.record_id}:") and item.role == role
                    and item.status == "已投递" for item in state.list_applications()):
                 return {"status": "already_submitted"}
             _fill_contact(page, contact)
 
-            upload = page.locator("input[type=file]")
-            if upload.count():
-                task.pause("请在招聘网站手动上传简历及所需附件，完成后点继续")
+            verify_resume = None
+            if require_reviewed_pdf:
+                main_form = page.locator(".form-form:visible")
+                form = main_form if main_form.count() == 1 else page
+                label = page.locator(".el-form-item__label").filter(
+                    has_text=re.compile(r"^[*\s]*(?:上传\s*)?(?:(?:个人|应聘|求职)\s*)?(?:简历|履历)(?:附件|文件|上传)?[：:\s]*$"))
+                field_group = form.locator(".el-form-item:visible").filter(has=label)
+                upload = field_group.locator('input[type="file"]')
+                if upload.count() != 1:
+                    raise ValueError("医院报名表没有可确认的简历上传字段，请核对报名表")
+                form_url = page.url
+                reviewed = task.prepare_application_resume(role, playwright=playwright)
+                task.check_cancelled()
+                role_field = form.get_by_placeholder("请选择岗位名称")
+
+                def verify_role() -> None:
+                    if page.url != form_url or role_field.input_value().strip() != role:
+                        raise ValueError(UNVERIFIED_RESUME)
+
+                verify_role()
+                verify_attachment = attach_reviewed_resume(
+                    page, upload, reviewed, role, hint=field_group.inner_text(),
+                    uploaded_items=field_group.locator(".el-upload-list__item.is-success"),
+                    before_upload=verify_role,
+                )
+
+                def verify_resume() -> None:
+                    verify_attachment()
+                    verify_role()
+            elif page.locator("input[type=file]").count():
+                task.pause("请在招聘网站手动上传 PDF 版简历及所需附件，完成后点继续")
 
             while True:
                 task.check_cancelled()
@@ -800,6 +865,8 @@ def run_hospital(
                 success = page.get_by_text("提交成功", exact=True)
                 if _visible(success):
                     success.wait_for(state="hidden", timeout=5000)
+                if verify_resume is not None:
+                    verify_resume()
                 save.click()
                 try:
                     success.wait_for(state="visible", timeout=10000)
@@ -809,10 +876,14 @@ def run_hospital(
                     details = "；".join(dict.fromkeys(item.strip() for item in errors if item.strip()))
                     task.pause(f"请补全报名表必填信息及附件{f'：{details}' if details else ''}，完成后点继续")
 
-            submit = page.get_by_role("button", name="提交审核")
+            confirm = page.locator(".againCheckInfo:visible")
+            submit_scope = confirm if confirm.count() == 1 else page
+            submit = submit_scope.get_by_role("button", name="提交审核", exact=True)
             task.check_cancelled()
             if not _visible(submit) or not submit.is_enabled():
                 return {"status": "unverified", "detail": "报名信息已保存，但提交审核按钮不可用"}
+            if verify_resume is not None:
+                verify_resume()
             submit.click()
             cancel_submit = page.get_by_role("button", name="撤销提交")
             for _ in range(20):

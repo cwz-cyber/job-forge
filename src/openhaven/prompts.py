@@ -19,6 +19,7 @@ class PromptPackage:
     system: str
     user: str
     schema_hint: dict[str, Any]
+    capture_trace_content: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -91,12 +92,23 @@ def build_role_selection_prompt(
 
 
 def build_resume_optimization_prompt(resume_text: str, role: str, jd_text: str,
-                                     error: str = "") -> PromptPackage:
+                                     error: str = "", *, rebuild_context: dict[str, Any] | None = None) -> PromptPackage:
+    system = RESUME_OPTIMIZE_SYSTEM
+    inputs: dict[str, Any] = {"基本简历": resume_text, "目标岗位": role, "岗位描述": jd_text}
+    if rebuild_context is not None:
+        system += ("\n局部返修未能生成有效改动。根据返修资料，从基本简历重新筛选岗位证据并生成完整版本。"
+                   "先为未覆盖的岗位要求寻找原文，再决定更换项目、调整顺序或重写项目中的具体职责和成果。"
+                   "保留已核对的匹配依据和教育事实。超页时压缩重复背景，内容不足时补充可核验的具体工作。"
+                   "版式有问题时按栏目要求重写对应条目。没有原文支持的经历或资质仍应省略。"
+                   "返修资料只用于诊断，所有事实仍以基本简历为准。")
+        inputs["返修资料"] = rebuild_context
+    if error:
+        system += "\n" + RESUME_OPTIMIZE_REPAIR.format(error=error)
     return PromptPackage(
-        system=RESUME_OPTIMIZE_SYSTEM + ("\n" + RESUME_OPTIMIZE_REPAIR.format(error=error) if error else ""),
-        user=json.dumps({"基本简历": resume_text, "目标岗位": role,
-                         "岗位描述": jd_text}, ensure_ascii=False),
+        system=system,
+        user=json.dumps(inputs, ensure_ascii=False),
         schema_hint=RESUME_OPTIMIZE_SCHEMA,
+        capture_trace_content=False,
     )
 
 

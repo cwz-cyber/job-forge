@@ -6,20 +6,32 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext
+from http import HTTPStatus
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.parse import quote
 
 from docx import Document
+from pypdf import PdfWriter
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from openhaven.application_tasks import ApplicationTask  # noqa: E402
 from openhaven.lark_jobs import Job  # noqa: E402
-from openhaven.llm import ScriptedLLM  # noqa: E402
+from openhaven.llm import OpenAICompatibleClient, ScriptedLLM  # noqa: E402
+from openhaven.resume import RESUME_LAYOUT_VERSION  # noqa: E402
+from openhaven.resume_check import REQUIRED_CHECKS, check_resume  # noqa: E402
+from openhaven.resume_pdf import _resume_html  # noqa: E402
 from openhaven.storage import JsonStateStore  # noqa: E402
-from openhaven.web import JobWebService  # noqa: E402
+from openhaven.web import JobWebService, make_handler  # noqa: E402
+
+
+def _project(duty: str = "负责接口设计。", *, name: str = "监控平台") -> str:
+    return f"{name}｜｜\n项目描述：用于系统巡检。\n个人职责：{duty}\n项目业绩：交付联调文档。"
 
 
 class JobWebServiceTests(unittest.TestCase):
@@ -44,6 +56,14 @@ class JobWebServiceTests(unittest.TestCase):
             )
         self.job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
                        None, "", "", (), ())
+        render = patch("openhaven.web.render_resume_pdf", return_value=b"%PDF-fixture")
+        self.resume_render = render.start()
+        self.addCleanup(render.stop)
+        checker = patch("openhaven.web.check_resume", return_value={"status": "pass", "checks": {
+            name: {"status": "pass", "message": "通过"} for name in REQUIRED_CHECKS
+        }})
+        checker.start()
+        self.addCleanup(checker.stop)
 
     def test_job_list_marks_configured_site(self) -> None:
         with patch("openhaven.web.LarkJobs") as source:
@@ -88,21 +108,404 @@ class JobWebServiceTests(unittest.TestCase):
                  "resume_website": "https://example.com", "resume_photo": f"data:image/png;base64,{photo}"}
         self.service.save_candidate_info(fixed.copy())
         self.assertNotIn(photo, self.service.state.path.read_text())
-        text = "计算机本科，参与智能体平台开发，负责需求梳理和接口设计。"
+        text = _project("负责需求梳理和接口设计。")
         self.service.save_resume("简历.txt", text.encode())
         answer = {"name": "模型改写的姓名", "role": "模型建议的岗位",
-                  "sections": {"projects": [{"text": "负责接口设计", "source": text}]}}
+                  "sections": {"projects": [{"text": text, "source": text}]}}
         with patch.object(self.service, "_article_llm", return_value=ScriptedLLM([answer, answer])):
             for role in ("系统设计岗", "售前架构师"):
                 result = self.service.optimize_resume({"role": role, "jd_text": "接口设计"})
                 self.assertEqual(result["role"], role)
+                self.assertEqual(result["filename"], f"张三-{role}.docx")
                 self.assertEqual({key: result[key] for key in fixed}, fixed)
                 document = Document(BytesIO(base64.b64decode(result["docx_base64"])))
                 details, portrait = document.tables[0].rows[0].cells
                 self.assertIn(f"求职方向：{role}", details.text)
-                self.assertIn("求职状态：应届毕业生 · 随时到岗 | 政治面貌：群众 | https://example.com", details.text)
+                metadata = "求职状态：应届毕业生 · 随时到岗    政治面貌：群众    https://example.com"
+                self.assertEqual(details.paragraphs[-1].text, metadata)
+                self.assertNotIn(metadata, [paragraph.text for paragraph in document.paragraphs])
                 self.assertTrue(portrait.paragraphs[0]._p.xpath(".//w:drawing"))
                 self.assertEqual(document.inline_shapes[0].width.pt, 62)
+
+    def test_resume_optimization_traces_manual_and_automatic_calls_without_resume_content(self) -> None:
+        source = _project("负责需求梳理和接口设计。")
+        self.service.state.save_candidate_info({"resume_text": source})
+        answer = {"sections": {"projects": [{"text": source, "source": source}]}}
+        response = json.dumps({
+            "choices": [{"message": {"content": json.dumps(answer)}}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+        }).encode()
+        generation = Mock()
+        observe = Mock(side_effect=lambda **_: nullcontext(generation))
+        langfuse = SimpleNamespace(get_client=lambda: SimpleNamespace(start_as_current_observation=observe))
+        client = OpenAICompatibleClient("https://model.example", "model-secret", "test-model")
+        task = ApplicationTask("resume-task", self.job, "工程师", _resume_optimizer=self.service.tasks.resume_optimizer)
+        with patch.object(self.service, "_article_llm", return_value=client), \
+                patch.dict(os.environ, {"LANGFUSE_PUBLIC_KEY": "public", "LANGFUSE_SECRET_KEY": "secret"}), \
+                patch.dict(sys.modules, {"langfuse": langfuse}), \
+                patch("openhaven.llm.urllib.request.urlopen", side_effect=lambda *_a, **_kw: BytesIO(response)) as send:
+            self.service.optimize_resume({"role": "工程师", "jd_text": "接口设计"})
+            task.optimize_resume("工程师", "接口设计")
+
+        self.assertEqual(observe.call_count, 2)
+        for call, task_id in zip(observe.call_args_list, (None, "resume-task")):
+            observation = call.kwargs
+            self.assertEqual(observation["name"], "optimize-resume")
+            self.assertEqual(observation["as_type"], "generation")
+            self.assertEqual(observation["metadata"]["task_type"], "resume_optimization")
+            self.assertEqual(observation["metadata"].get("task_id"), task_id)
+            self.assertIsNone(observation["input"])
+        self.assertEqual(generation.update.call_count, 2)
+        for call in generation.update.call_args_list:
+            self.assertNotIn("output", call.kwargs)
+            self.assertEqual(call.kwargs["usage_details"]["total_tokens"], 16)
+        request = json.loads(send.call_args.args[0].data)
+        prompt, _ = json.JSONDecoder().raw_decode(request["messages"][1]["content"])
+        self.assertEqual(prompt["基本简历"], source)
+
+    def test_generated_resume_is_reopened_from_the_posted_job_and_role(self) -> None:
+        source = _project("负责接口设计和系统联调。")
+        self.service.state.save_candidate_info({"resume_text": source, "email": "fixture@example.com"})
+        role = "工程师"
+        record_id = self.job.record_id
+        first = _project("负责接口设计。")
+        revised = _project("负责系统联调。")
+        model = ScriptedLLM([
+            {"sections": {"projects": [{"text": first, "source": source}]}},
+            {"edits": [{"section": "项目经验", "index": 0, "text": revised, "source": source}]},
+        ])
+        checks = {name: {"status": "pass", "message": "通过"} for name in REQUIRED_CHECKS}
+        passed = {"status": "pass", "checks": checks}
+        missing = {"status": "warning", "message": "有缺口", "gaps": ["系统联调"]}
+        task = ApplicationTask("resume-task", self.job, role, _resume_optimizer=self.service.tasks.resume_optimizer)
+        with patch.object(self.service, "_article_llm", return_value=model), \
+             patch("openhaven.web.check_resume", side_effect=[
+                 passed, {"status": "warning", "checks": {**checks, "match": missing}}, passed, passed,
+             ]) as review:
+            manual = self.service.optimize_resume({"record_id": record_id, "role": role, "jd_text": "接口设计"})
+            self.assertEqual(self.service.latest_optimized_resume(record_id, role), {"resume": manual})
+            automated = task.optimize_resume(role, "系统联调")
+            reused = task.prepare_application_resume(role, playwright=None)
+        self.assertEqual(review.call_args_list[1].args[0]["sections"][0]["bullets"], [first])
+        self.assertEqual(review.call_args_list[1].args[1], "系统联调")
+        self.assertEqual(review.call_args_list[2].kwargs["required"], ("系统联调",))
+        self.assertEqual(automated["sections"][0]["bullets"], [revised])
+        self.assertEqual(reused["sections"], automated["sections"])
+        self.assertEqual(reused["pdf_base64"], automated["pdf_base64"])
+        self.assertEqual(reused["quality_check"]["repair_attempts"], 0)
+        self.assertEqual(len(model.prompts), 2)
+
+        self.service.state = JsonStateStore(self.service.state.path)
+        handler_type = make_handler(self.service)
+        handler = handler_type.__new__(handler_type)
+        handler._send = Mock()
+        handler.path = f"/api/resumes/optimized?record_id={record_id}&role=%E5%B7%A5%E7%A8%8B%E5%B8%88"
+        handler.do_GET()
+        handler._send.assert_called_once_with(HTTPStatus.OK, {"resume": reused})
+        self.assertEqual(self.service.latest_optimized_resume("unknown", role), {"resume": None})
+
+    def test_resume_retries_a_truncated_completion_and_stores_the_repaired_document(self) -> None:
+        source = _project("负责接口设计和测试。")
+        self.service.state.save_candidate_info({"resume_text": source})
+        client = OpenAICompatibleClient("https://model.example", "secret", "test-model", json_mode=False)
+        reply = {"sections": {"projects": [{"text": source, "source": source}]}}
+        responses = [
+            {"choices": [{"message": {"content": '{"sections":'}, "finish_reason": "length"}]},
+            {"choices": [{"message": {"content": json.dumps(reply)}}]},
+        ]
+        with patch.object(self.service, "_article_llm", return_value=client), \
+                patch("openhaven.llm.urllib.request.urlopen",
+                      side_effect=[BytesIO(json.dumps(response).encode()) for response in responses]) as send:
+            payload = {"record_id": self.job.record_id, "role": "工程师", "jd_text": "接口设计"}
+            result = self.service.optimize_resume(payload)
+        self.assertEqual(send.call_count, 2)
+        retry = json.loads(send.call_args.args[0].data)
+        self.assertIn("JSON 被截断", retry["messages"][0]["content"])
+        self.assertEqual(self.service.latest_optimized_resume(self.job.record_id, "工程师"), {"resume": result})
+        versions = self.service.state._read()["optimized_resumes"][self.service.state.user_id]
+        self.assertEqual(len(versions[self.job.record_id]["工程师"]), 1)
+
+    def test_legacy_resume_skips_incomplete_project_without_overwriting_history(self) -> None:
+        role = "工程师"
+        complete = _project()
+        incomplete = "工单平台\n项目描述：巡检服务。\n个人职责：维护脚本。"
+        resume = {"role": role, "docx_base64": "saved-file", "quality_check": {"status": "pass"},
+                  "sections": [{"title": "项目经验", "bullets": [incomplete, complete]}]}
+        self.service.state.save_optimized_resume(self.job.record_id, resume)
+        preview = self.service.latest_optimized_resume(self.job.record_id, role)["resume"]
+        self.assertEqual(preview["sections"][0]["bullets"], [complete])
+        self.assertEqual(preview["sections"][0]["entries"][0]["heading"], ["监控平台", "", ""])
+        self.assertEqual(preview["quality_check"]["checks"]["format"]["issues"], ["“工单平台”缺少项目业绩"])
+        doc = Document(BytesIO(base64.b64decode(preview["docx_base64"])))
+        self.assertEqual([table.cell(0, 0).text for table in doc.tables], ["监控平台"])
+        self.assertEqual(self.service.state.latest_optimized_resume(self.job.record_id, role), resume)
+
+    def test_legacy_resume_with_four_projects_exports_three_without_changing_history(self) -> None:
+        role = "工程师"
+        projects = [_project(name=f"项目{index}") for index in range(1, 5)]
+        archived = {"role": role, "filename": "工程师-优化简历.docx", "docx_base64": "old-file",
+                    "pdf_base64": base64.b64encode(b"%PDF-old").decode("ascii"), "quality_check": {"status": "pass"},
+                    "sections": [{"title": "项目经验", "bullets": projects}]}
+        self.service.state.save_optimized_resume(self.job.record_id, archived)
+        preview = self.service.latest_optimized_resume(self.job.record_id, role)["resume"]
+        self.assertEqual(preview["sections"][0]["bullets"], projects[:3])
+        self.assertNotIn("quality_check", preview)
+        doc = Document(BytesIO(base64.b64decode(preview["docx_base64"])))
+        self.assertEqual([table.cell(0, 0).text for table in doc.tables], ["项目1", "项目2", "项目3"])
+        self.assertEqual(self.service.optimized_resume_pdf(self.job.record_id, role)[1], b"%PDF-fixture")
+        self.assertEqual(self.resume_render.call_args.args[0]["sections"][0]["bullets"], projects[:3])
+        self.assertEqual(self.service.state.latest_optimized_resume(self.job.record_id, role), archived)
+
+    def test_legacy_resume_exports_no_more_than_three_core_skills(self) -> None:
+        role = "工程师"
+        skills = ["接口设计", "故障定位", "发布巡检", "配置管理", "文档交接"]
+        resume = {"role": role, "docx_base64": "old-file", "pdf_base64": base64.b64encode(b"%PDF-old").decode("ascii"),
+                  "sections": [{"title": "核心技能", "bullets": skills}]}
+        self.service.state.save_optimized_resume(self.job.record_id, resume)
+        preview = self.service.latest_optimized_resume(self.job.record_id, role)["resume"]
+        self.assertEqual(preview["sections"][0]["bullets"], skills[:3])
+        doc = Document(BytesIO(base64.b64decode(preview["docx_base64"])))
+        self.assertEqual([p.text for p in doc.paragraphs if p.text.startswith("•\t")], [f"•\t{skill}" for skill in skills[:3]])
+        self.assertEqual(self.service.optimized_resume_pdf(self.job.record_id, role)[1], b"%PDF-fixture")
+        self.assertEqual(self.resume_render.call_args.args[0]["sections"][0]["bullets"], skills[:3])
+        self.assertEqual(self.service.state.latest_optimized_resume(self.job.record_id, role), resume)
+
+    def test_saved_resume_download_rebuilds_previous_page_layout(self) -> None:
+        role = "工程师"
+        archived = {"role": role, "layout_version": 3, "docx_base64": "old-file",
+                    "pdf_base64": base64.b64encode(b"%PDF-old").decode("ascii"),
+                    "sections": [{"title": "核心技能", "bullets": ["负责接口设计"]}]}
+        self.service.state.save_optimized_resume(self.job.record_id, archived)
+        latest = self.service.latest_optimized_resume(self.job.record_id, role)["resume"]
+        doc = Document(BytesIO(base64.b64decode(latest["docx_base64"])))
+        self.assertEqual(doc.sections[0].top_margin.pt, 30)
+        self.assertEqual(doc.styles["Normal"].paragraph_format.line_spacing.pt, 14.3)
+        self.assertEqual(self.service.optimized_resume_pdf(self.job.record_id, role)[1], b"%PDF-fixture")
+        self.assertEqual(self.service.state.latest_optimized_resume(self.job.record_id, role), archived)
+
+    def test_downloads_a_pdf_attachment_for_the_selected_saved_resume(self) -> None:
+        role = "工程师"
+        self.service.state.save_optimized_resume(self.job.record_id, {
+            "name": "张三", "role": role, "filename": "工程师-优化简历.docx",
+            "sections": [{"title": "项目经验", "bullets": [_project()]}],
+        })
+        self.assertEqual(self.service.latest_optimized_resume(self.job.record_id, role)["resume"]["filename"],
+                         "张三-工程师.docx")
+        handler_type = make_handler(self.service)
+        handler = handler_type.__new__(handler_type)
+        handler.path = f"/api/resumes/optimized.pdf?record_id={self.job.record_id}&role=%E5%B7%A5%E7%A8%8B%E5%B8%88"
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler.wfile = BytesIO()
+        with patch("openhaven.web.render_resume_pdf", return_value=b"%PDF-test") as render:
+            handler.do_GET()
+        handler.send_response.assert_called_once_with(HTTPStatus.OK)
+        handler.send_header.assert_any_call("Content-Type", "application/pdf")
+        handler.send_header.assert_any_call(
+            "Content-Disposition",
+            f"attachment; filename*=UTF-8''{quote('张三-工程师.pdf')}",
+        )
+        self.assertEqual(handler.wfile.getvalue(), b"%PDF-test")
+        self.assertEqual(render.call_args.args[0]["sections"][0]["entries"][0]["heading"], ["监控平台", "", ""])
+
+    def test_optimization_saves_the_quality_report_and_downloads_the_reviewed_pdf(self) -> None:
+        source = _project("负责接口设计编缉和联调。")
+        role = "工程师"
+        self.service.state.save_candidate_info({"resume_text": source})
+        document = PdfWriter()
+        for _ in range(2):
+            document.add_blank_page(width=595.28, height=841.89)
+        buffer = BytesIO()
+        document.write(buffer)
+        pdf = buffer.getvalue()
+        self.resume_render.return_value = pdf
+        model = ScriptedLLM([
+            {"sections": {"projects": [{"text": source, "source": source}]}},
+            {"requirements": [
+                {"requirement": "负责接口设计", "evidence": "负责接口设计"},
+                {"requirement": "熟悉容器部署", "evidence": ""},
+                {"requirement": "精通不存在的要求", "evidence": "编缉"},
+            ], "typos": [{"original": "编缉", "suggestion": "编辑"},
+                         {"original": "简历中没有这段", "suggestion": "不应采纳"}]},
+        ])
+        with patch.object(self.service, "_article_llm", return_value=model), \
+                patch("openhaven.web.check_resume", wraps=check_resume):
+            resume = self.service.optimize_resume({
+                "record_id": self.job.record_id, "role": role, "jd_text": "负责接口设计，熟悉容器部署",
+            })
+        checks = resume["quality_check"]["checks"]
+        self.assertEqual(checks["pagination"]["pages"], 2)
+        self.assertEqual(checks["pagination"]["status"], "warning")
+        self.assertIn("PDF 缺少可提取的文字", checks["format"]["issues"])
+        self.assertEqual(checks["match"]["gaps"], ["熟悉容器部署"])
+        self.assertEqual(checks["match"]["matched"], [{"requirement": "负责接口设计", "evidence": "负责接口设计"}])
+        self.assertEqual(checks["spelling"]["issues"], [{"original": "编缉", "suggestion": "编辑"}])
+        self.assertEqual(self.service.latest_optimized_resume(self.job.record_id, role)["resume"]["quality_check"],
+                         resume["quality_check"])
+        self.assertEqual(self.service.optimized_resume_pdf(self.job.record_id, role), (f"简历-{role}.pdf", pdf))
+        self.resume_render.assert_called_once()
+
+    def test_resume_exports_highlight_only_keywords_verified_in_matching_evidence(self) -> None:
+        role = "开发工程师"
+        source = _project("使用 Go 编写接口，并整理 Golang 项目说明。")
+        self.service.state.save_candidate_info({"resume_text": source, "email": "fixture@example.com"})
+        model = ScriptedLLM([
+            {"sections": {"projects": [{"text": source, "source": source}]}},
+            {"requirements": [{"requirement": "熟悉 Go 开发", "evidence": "使用 Go 编写接口", "keywords": ["Go", "Docker"]}],
+             "typos": []},
+        ])
+        self.resume_render.side_effect = [b"%PDF-plain", b"%PDF-highlighted"]
+        layout = ({"status": "pass", "message": "通过"},) * 3
+        with patch.object(self.service, "_article_llm", return_value=model), \
+             patch("openhaven.web.check_resume", wraps=check_resume), \
+             patch("openhaven.resume_check.check_resume_layout", return_value=layout), \
+             patch("openhaven.web.check_resume_layout", return_value=layout) as recheck:
+            resume = self.service.optimize_resume({"record_id": self.job.record_id, "role": role, "jd_text": "熟悉 Go 开发"})
+        recheck.assert_called_once_with(self.resume_render.call_args.args[0], b"%PDF-highlighted")
+        self.assertEqual(resume["matched_keywords"], ["Go"])
+        self.assertEqual(self.service.latest_optimized_resume(self.job.record_id, role)["resume"]["matched_keywords"], ["Go"])
+        html = _resume_html(resume)
+        self.assertIn("使用 <strong>Go</strong> 编写接口", html)
+        self.assertIn("Golang 项目说明", html)
+        doc = Document(BytesIO(base64.b64decode(resume["docx_base64"])))
+        paragraph = next(p for p in doc.paragraphs if "使用 Go 编写接口" in p.text)
+        self.assertEqual([run.text for run in paragraph.runs if run.bold], ["Go"])
+        self.assertEqual(self.service.optimized_resume_pdf(self.job.record_id, role)[1], b"%PDF-highlighted")
+
+    def test_saved_resume_can_highlight_existing_match_evidence(self) -> None:
+        role = "工程师"
+        archived = {"role": role, "layout_version": RESUME_LAYOUT_VERSION, "docx_base64": "old",
+                    "pdf_base64": base64.b64encode(b"%PDF-old").decode("ascii"),
+                    "sections": [{"title": "核心技能", "bullets": ["使用 Docker 部署服务。"]}],
+                    "quality_check": {"checks": {"match": {"matched": [
+                        {"requirement": "熟悉 Docker 部署", "evidence": "Docker 部署"},
+                    ]}}}}
+        self.service.state.save_optimized_resume(self.job.record_id, archived)
+        resume = self.service.latest_optimized_resume(self.job.record_id, role)["resume"]
+        self.assertEqual(resume["matched_keywords"], ["Docker"])
+        doc = Document(BytesIO(base64.b64decode(resume["docx_base64"])))
+        self.assertIn("Docker", [run.text for paragraph in doc.paragraphs for run in paragraph.runs if run.bold])
+        self.assertEqual(self.service.optimized_resume_pdf(self.job.record_id, role)[1], b"%PDF-fixture")
+        self.assertEqual(self.service.state.latest_optimized_resume(self.job.record_id, role), archived)
+
+    def test_repairs_only_failed_content_and_keeps_checking_the_same_requirements(self) -> None:
+        original = _project("负责接口设计和文档编缉，使用 Docker 部署。")
+        education = "示例学校｜本科｜2020–2024"
+        self.service.state.save_candidate_info({"resume_text": original + "\n" + education,
+                                                "email": "fixture@example.com"})
+        usable_pdf = b"%PDF-checked-final"
+        self.resume_render.side_effect = [b"%PDF-first", b"%PDF-second", usable_pdf]
+        checker = {name: {"status": "pass", "message": "通过"} for name in REQUIRED_CHECKS}
+        match = {"status": "warning", "message": "有缺口", "gaps": ["熟悉 Docker 部署"]}
+        typo = {"status": "warning", "message": "有错字", "issues": [{"original": "编缉", "suggestion": "编辑"}]}
+        reports = [
+            {"status": "warning", "checks": {**checker, "match": match}},
+            {"status": "warning", "checks": {**checker, "spelling": typo}},
+            {"status": "pass", "checks": checker},
+        ]
+        edited = original
+        model = ScriptedLLM([
+            {"sections": {"projects": [{"text": _project("负责接口设计和文档编缉。"), "source": original}],
+                          "education": [{"text": education, "source": education}]}},
+            {"edits": [{"section": "项目经验", "index": 0, "text": edited, "source": original}]},
+            {"edits": [{"section": "项目经验", "index": 0, "text": edited.replace("编缉", "编辑"), "source": original},
+                       {"section": "教育背景", "index": 0, "text": "另一所学校｜本科｜2020–2024", "source": education}]},
+        ])
+        with patch.object(self.service, "_article_llm", return_value=model), \
+             patch("openhaven.web.check_resume", side_effect=reports) as review:
+            result = self.service.optimize_resume({"record_id": self.job.record_id, "role": "工程师",
+                                                   "jd_text": "熟悉 Docker 部署"})
+        self.assertEqual(result["quality_check"]["status"], "pass")
+        self.assertEqual(result["quality_check"]["repair_attempts"], 2)
+        self.assertEqual([item.kwargs["required"] for item in review.call_args_list],
+                         [(), ("熟悉 Docker 部署",), ("熟悉 Docker 部署",)])
+        self.assertEqual(result["sections"][0]["bullets"], [edited.replace("编缉", "编辑")])
+        self.assertEqual(result["sections"][1]["bullets"], [education])
+        self.assertEqual(set(json.loads(model.prompts[-1].user)["未通过检查"]), {"spelling"})
+        self.assertEqual(self.service.optimized_resume_pdf(self.job.record_id, "工程师")[1], usable_pdf)
+
+    def test_resume_repairs_past_three_rounds_and_retries_repeated_content(self) -> None:
+        duties = ["负责接口设计。", "维护 Docker 配置。", "编写部署文档。", "梳理回滚步骤。", "完成上线验证。"]
+        drafts = [_project("".join(duties[:length])) for length in range(1, len(duties) + 1)]
+        source = drafts[-1]
+        self.service.state.save_candidate_info({"resume_text": source, "email": "fixture@example.com"})
+
+        def edit(text):
+            return {"edits": [{"section": "项目经验", "index": 0, "text": text, "source": source}]}
+
+        model = ScriptedLLM([{"sections": {"projects": [{"text": drafts[0], "source": source}]}},
+                             edit(drafts[0]), *(edit(draft) for draft in drafts[1:])])
+        checks = {name: {"status": "pass", "message": "通过"} for name in REQUIRED_CHECKS}
+        gap = {"status": "warning", "message": "有缺口", "gaps": ["完成上线验证"]}
+        reports = [{"status": "warning", "checks": {**checks, "match": gap}}] * 4
+        reports.append({"status": "pass", "checks": checks})
+        with patch.object(self.service, "_article_llm", return_value=model), \
+             patch("openhaven.web.check_resume", side_effect=reports):
+            result = self.service.optimize_resume({"record_id": self.job.record_id, "role": "工程师",
+                                                   "jd_text": "完成上线验证"})
+        self.assertEqual(result["quality_check"]["status"], "pass")
+        self.assertEqual(result["quality_check"]["repair_attempts"], 5)
+        self.assertIn("重复", json.loads(model.prompts[2].user)["上次返修反馈"])
+        self.assertEqual(result["sections"][0]["bullets"], [source])
+
+    def test_application_rebuilds_after_stalled_repairs_and_continues_after_a_duplicate_rebuild(self) -> None:
+        drafts = [_project("设计接口。" + detail) for detail in (
+            "", "编写文档。", "梳理回滚步骤。", "完成上线验证。", "部署 Docker 服务。",
+        )]
+        source = "\n".join(drafts)
+        self.service.state.save_candidate_info({"resume_text": source, "email": "fixture@example.com"})
+
+        def sections(text):
+            return {"sections": {"projects": [{"text": text, "source": text}]}}
+
+        def edit(text):
+            return {"edits": [{"section": "项目经验", "index": 0, "text": text, "source": text}]}
+
+        matched = {"requirement": "设计接口", "evidence": "设计接口"}
+        gap = {"requirement": "部署 Docker 服务", "evidence": ""}
+        needs_repair = {"requirements": [matched, gap], "typos": []}
+        passed = {"requirements": [matched, {**gap, "evidence": "部署 Docker 服务"}], "typos": []}
+        selection = {"requirements": ["设计接口", "部署 Docker 服务"]}
+        responses = [sections(drafts[0]), selection, needs_repair, *([{"edits": []}] * 3), sections(drafts[0])]
+        for draft in drafts[1:-1]:
+            responses.extend((edit(draft), needs_repair))
+        responses.extend((sections(drafts[-1]), passed))
+        model = ScriptedLLM(responses)
+        scripted_reply = model.complete_json
+
+        def complete_json(*args, **kwargs):
+            self.assertTrue(model.responses, "自动返修超出了预期的模型调用次数")
+            return scripted_reply(*args, **kwargs)
+
+        task = ApplicationTask("resume-task", self.job, "工程师", _resume_optimizer=self.service.tasks.resume_optimizer)
+        layout = ({"status": "pass", "message": "通过"},) * 3
+        with patch.object(self.service, "_article_llm", return_value=model), \
+             patch.object(model, "complete_json", side_effect=complete_json), \
+             patch("openhaven.web.check_resume", wraps=check_resume) as review, \
+             patch("openhaven.resume_check.check_resume_layout", return_value=layout), \
+             patch("openhaven.web.check_resume_layout", return_value=layout), \
+             patch("openhaven.web.time") as retry_wait:
+            result = task.optimize_resume("工程师", "设计接口，部署 Docker 服务")
+
+        self.assertEqual(result["quality_check"]["status"], "pass")
+        self.assertEqual(result["quality_check"]["repair_attempts"], 8)
+        self.assertEqual(result["sections"][0]["bullets"], [drafts[-1]])
+        self.assertFalse(model.responses)
+        requests = [json.loads(prompt.user) for prompt in model.prompts]
+        rebuilds = [body["返修资料"] for body in requests if "返修资料" in body]
+        self.assertEqual(len(rebuilds), 2)
+        self.assertEqual(rebuilds[1]["未通过检查"]["match"]["gaps"], ["部署 Docker 服务"])
+        self.assertEqual(rebuilds[1]["已核对的岗位证据"], [matched])
+        self.assertEqual(review.call_args.kwargs["required"], ("设计接口", "部署 Docker 服务"))
+        self.assertGreater(retry_wait.sleep.call_count, 0)
+
+    def test_application_reports_missing_resume_before_calling_model(self) -> None:
+        task = ApplicationTask("resume-task", self.job, "工程师", _resume_optimizer=self.service.tasks.resume_optimizer)
+        with patch.object(self.service, "_article_llm") as model:
+            with self.assertRaisesRegex(ValueError, "没有可用的岗位简历"):
+                task.optimize_resume("工程师", "熟悉接口设计")
+        model.assert_not_called()
 
     def test_latest_application_task_exposes_saved_flow(self) -> None:
         self.service.state.save_task({

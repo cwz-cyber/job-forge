@@ -1,7 +1,30 @@
 <script setup>
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
 
-defineProps({ resume: { type: Object, required: true } })
+const props = defineProps({ resume: { type: Object, required: true } })
+
+const emphasis = computed(() => {
+  const words = [...new Set(props.resume.matched_keywords || [])].sort((a, b) => b.length - a.length)
+  if (!words.length) return null
+  return new RegExp(words.map((word) => {
+    const left = /^[A-Za-z0-9_]/.test(word) ? '(?<![A-Za-z0-9_])' : ''
+    const right = /[A-Za-z0-9_+#]$/.test(word) ? '(?![A-Za-z0-9_])' : ''
+    return left + word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + right
+  }).join('|'), 'g')
+})
+
+function KeywordText({ text }) {
+  if (!emphasis.value) return text
+  const parts = []
+  let offset = 0
+  for (const match of text.matchAll(emphasis.value)) {
+    parts.push(text.slice(offset, match.index), h('strong', match[0]))
+    offset = match.index + match[0].length
+  }
+  parts.push(text.slice(offset))
+  return parts
+}
+KeywordText.props = ['text']
 
 const pageSpace = ref(null)
 const sheet = ref(null)
@@ -33,6 +56,7 @@ const sectionSubtitles = {
   社团经历: 'Campus Activities',
   自我评价: 'Self-Assessment',
 }
+const experienceTitles = new Set(['项目经验', '项目经历', '实习经历', '实习与项目经历'])
 </script>
 
 <template>
@@ -41,42 +65,50 @@ const sectionSubtitles = {
       <article ref="sheet" class="resume-sheet" :style="{ transform: `scale(${scale})` }">
         <p class="resume-banner" lang="en">Personal Resume</p>
         <header class="resume-basics">
-          <div class="resume-basic-details">
-            <h3>{{ resume.name ? `${resume.name}的简历` : '个人简历' }}</h3>
-            <p v-if="resume.phone || resume.email" class="resume-contact">
-              <span v-if="resume.phone">电话：<strong>{{ resume.phone }}</strong></span>
-              <span v-if="resume.email">邮箱：<strong>{{ resume.email }}</strong></span>
-            </p>
-            <p class="resume-direction">求职方向：<strong>{{ resume.role }}</strong></p>
-            <p v-if="resume.resume_status || resume.political_status || resume.resume_website" class="resume-meta">
-              {{ [resume.resume_status && `求职状态：${resume.resume_status}`, resume.political_status && `政治面貌：${resume.political_status}`, resume.resume_website].filter(Boolean).join(' | ') }}
-            </p>
-          </div>
-          <div v-if="resume.resume_photo" class="resume-photo">
-            <img :src="resume.resume_photo" alt="简历照片" />
+          <div class="resume-identity">
+            <div class="resume-basic-details">
+              <h3>{{ resume.name ? `${resume.name}的简历` : '个人简历' }}</h3>
+              <p v-if="resume.phone || resume.email" class="resume-contact">
+                <span v-if="resume.phone">电话：<strong>{{ resume.phone }}</strong></span>
+                <span v-if="resume.email">邮箱：<strong>{{ resume.email }}</strong></span>
+              </p>
+              <p class="resume-direction">求职方向：<strong>{{ resume.role }}</strong></p>
+              <p v-if="resume.resume_status || resume.political_status || resume.resume_website" class="resume-meta">
+                <span v-if="resume.resume_status">求职状态：{{ resume.resume_status }}</span>
+                <span v-if="resume.political_status">政治面貌：{{ resume.political_status }}</span>
+                <span v-if="resume.resume_website">{{ resume.resume_website }}</span>
+              </p>
+            </div>
+            <img v-if="resume.resume_photo" class="resume-photo" :src="resume.resume_photo" alt="简历照片" />
           </div>
         </header>
-        <section v-for="section in resume.sections" :key="section.title" class="resume-section">
+        <section v-for="section in resume.sections.filter(item => item.entries?.length || item.bullets?.length)"
+          :key="section.title" class="resume-section" :class="{ 'resume-experience': experienceTitles.has(section.title),
+            'resume-education': section.title === '教育背景' }">
           <h4><span>{{ section.title }}</span><em lang="en">{{ sectionSubtitles[section.title] }}</em></h4>
           <div v-if="section.entries">
             <article v-for="(entry, index) in section.entries" :key="index" class="resume-entry">
               <div v-if="entry.heading.length" class="resume-entry-heading">
-                <strong>{{ entry.heading[0] }}</strong><span>{{ entry.heading[1] }}</span><span>{{ entry.heading[2] }}</span>
+                <strong>{{ entry.heading[0] }}</strong><span><KeywordText :text="entry.heading[1]" /></span>
+                <span><KeywordText :text="entry.heading[2]" /></span>
               </div>
               <p v-for="(detail, detailIndex) in entry.details" :key="detailIndex"
-                :class="{ 'resume-entry-bullet': detail.label || !entry.heading.length }">
-                <strong v-if="detail.label">{{ detail.label }}：</strong>{{ detail.text }}
+                :class="{ 'resume-entry-bullet': section.title === '教育背景' || ['个人职责', '项目业绩'].includes(detail.label)
+                  || (!entry.heading.length && !experienceTitles.has(section.title)) }">
+                <span v-if="detail.label">{{ detail.label }}：</span><KeywordText :text="detail.text" />
               </p>
             </article>
           </div>
           <ul v-else-if="section.bullets.length">
-            <li v-for="(bullet, index) in section.bullets" :key="index">{{ bullet }}</li>
+            <li v-for="(bullet, index) in section.bullets" :key="index"><KeywordText :text="bullet" /></li>
           </ul>
         </section>
       </article>
     </div>
   </div>
 </template>
+
+<style scoped src="../../src/openhaven/resume.css"></style>
 
 <style scoped>
 .resume-preview-frame {
@@ -88,80 +120,6 @@ const sectionSubtitles = {
   border-radius: 8px;
 }
 
-.resume-sheet {
-  box-sizing: border-box;
-  width: 595.3pt;
-  min-height: 841.9pt;
-  padding: 36pt;
-  transform-origin: top left;
-  background: #fff;
-  color: #202938;
-  font: 14pt/1.4 "PingFang SC", "Microsoft YaHei", sans-serif;
-  overflow-wrap: anywhere;
-}
-
 .resume-page-space { overflow: hidden; }
-
-.resume-banner {
-  display: flex;
-  align-items: center;
-  gap: 8pt;
-  margin: 0 0 14pt;
-  padding: 3pt 12pt;
-  border-top: 2.5pt solid #10b981;
-  background: #f4f5f6;
-  color: #697280;
-  text-align: center;
-  font: 9pt/14pt Arial, sans-serif;
-  letter-spacing: 1.7pt;
-}
-
-.resume-banner::before, .resume-banner::after {
-  content: '';
-  flex: 1;
-  border-top: 0.5pt solid #d0d8e4;
-}
-
-.resume-sheet h3 {
-  margin: 0 0 4pt;
-  color: #10b981;
-  font-size: 24pt;
-  line-height: 30pt;
-}
-
-.resume-basics { display: flex; margin-bottom: 9pt; }
-.resume-basic-details { flex: 1; min-width: 0; }
-.resume-photo { flex: 0 0 84pt; display: flex; justify-content: flex-end; align-items: flex-start; }
-.resume-photo img { display: block; max-width: 62pt; max-height: 90pt; }
-
-.resume-contact {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 10pt;
-  margin: 0 0 3pt;
-}
-
-.resume-contact, .resume-direction, .resume-meta { color: #697280; }
-.resume-contact strong, .resume-direction strong { color: #202938; }
-.resume-direction, .resume-meta { margin: 0 0 3pt; }
-.resume-section { margin-top: 6pt; }
-.resume-section h4 {
-  display: flex;
-  align-items: baseline;
-  gap: 4pt;
-  margin: 0 0 3pt;
-  border-bottom: 0.5pt solid #c8eedf;
-  font: bold 14pt/1.4 "PingFang SC", "Microsoft YaHei", sans-serif;
-}
-
-.resume-section h4 span { padding: 0 6pt; background: #10b981; color: #fff; }
-.resume-section h4 em { color: #10b981; font: italic 9pt Arial, sans-serif; }
-.resume-section ul { margin: 0; padding-left: 15pt; }
-.resume-section li { margin-bottom: 3pt; white-space: pre-line; }
-.resume-entry + .resume-entry { margin-top: 6pt; }
-.resume-entry-heading { display: grid; grid-template-columns: 210pt 175pt 1fr; margin: 3pt 0; }
-.resume-entry-heading > :last-child { text-align: right; }
-.resume-entry p { margin: 0 0 3pt; white-space: pre-line; }
-.resume-entry-bullet { position: relative; padding-left: 15pt; }
-.resume-entry-bullet::before { content: '•'; position: absolute; left: 4pt; }
+.resume-sheet { transform-origin: top left; }
 </style>

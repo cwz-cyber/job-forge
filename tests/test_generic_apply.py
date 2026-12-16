@@ -6,12 +6,15 @@ import types
 import unittest
 from contextlib import closing
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from openhaven.generic_apply import _active_page, _opened_role, _recent_form_visit, _restore_tupu_draft, _try_saved_login, run_generic  # noqa: E402
+from openhaven.generic_apply import (  # noqa: E402
+    HOTJOB_DELIVERY_MISMATCH, _HotjobDeliveryCheck, _active_page, _opened_role, _prepare_hotjob_resume, _recent_form_visit, _restore_tupu_draft,
+    _try_saved_login, run_generic,
+)
 from openhaven.lark_jobs import Job  # noqa: E402
 from openhaven.llm import ModelError  # noqa: E402
 from openhaven.role_selection import NoSuitableRole, RoleMatchUncertain  # noqa: E402
@@ -19,6 +22,109 @@ from openhaven.storage import JsonStateStore  # noqa: E402
 
 
 class GenericApplyTests(unittest.TestCase):
+    def test_hotjob_direct_editor_imports_reviewed_file_before_saving(self) -> None:
+        detail_url = "https://fixture.hotjob.cn/tenant/pb/posDetail.html?postId=target"
+        detail = Mock(url=detail_url)
+        detail.is_closed.return_value = False
+        editor = Mock(url="https://fixture.hotjob.cn/tenant/pb/resumeOperation.html?pid=target&resumeId=new")
+        editor.is_closed.return_value = False
+        editor.get_by_text.return_value.first.is_visible.return_value = False
+        editor.locator.return_value.count.return_value = 1
+        editor.locator.return_value.locator.return_value.count.return_value = 1
+        browser = types.SimpleNamespace(pages=[detail])
+        action = Mock()
+        task = Mock()
+        resume = task.optimize_resume.return_value
+        steps = []
+        action.click.side_effect = lambda **_: (steps.append("open"), browser.pages.append(editor))
+        save = Mock()
+        save.click.side_effect = lambda **_: steps.append("save")
+        payload = {"name": "测试人-开发工程师.pdf", "buffer": b"%PDF-fixture"}
+        with patch("openhaven.generic_apply._hotjob_role_description", return_value="当前岗位职责") as description, \
+             patch("openhaven.generic_apply.reviewed_resume_pdf", side_effect=lambda *args: steps.append("check")), \
+             patch("openhaven.generic_apply._hotjob_resume_payload", return_value=payload) as upload_payload, \
+             patch("openhaven.generic_apply._import_hotjob_editor_resume", side_effect=lambda *args: steps.append("import")) as upload, \
+             patch("openhaven.generic_apply._button", return_value=save), \
+             patch("openhaven.generic_apply.fill_known_fields"), \
+             patch("openhaven.generic_apply._missing_required", return_value=[]):
+            playwright = object()
+            result = _prepare_hotjob_resume(task, browser, detail, detail_url, action, {}, "开发工程师", playwright=playwright)
+        self.assertEqual(result, ("new", "full"))
+        self.assertEqual(steps, ["check", "open", "import", "save"])
+        description.assert_called_once_with(task, detail, "开发工程师")
+        task.optimize_resume.assert_called_once_with("开发工程师", "当前岗位职责", playwright=playwright)
+        self.assertIs(upload_payload.call_args.args[0], resume)
+        self.assertIs(upload.call_args.args[-1], payload)
+
+    def test_hotjob_does_not_open_editor_if_resume_fails_preflight(self) -> None:
+        detail = Mock()
+        action = Mock()
+        task = Mock()
+        task.optimize_resume.return_value = {"quality_check": {"status": "warning"}}
+        with patch("openhaven.generic_apply._hotjob_role_description", return_value="当前岗位职责"):
+            with self.assertRaisesRegex(ValueError, "简历尚未通过全部检查"):
+                _prepare_hotjob_resume(task, object(), detail, "https://fixture.hotjob.cn/t/pb/posDetail.html?postId=target", action, {}, "开发工程师",
+                                       playwright=object())
+        action.click.assert_not_called()
+
+    def test_hotjob_classic_editor_must_match_resume_id_from_upload(self) -> None:
+        detail_url = "https://fixture.hotjob.cn/t/pb/posDetail.html?postId=target"
+        for editor_id in ("saved", "old"):
+            with self.subTest(editor_id=editor_id):
+                detail = Mock(url=detail_url)
+                detail.is_closed.return_value = False
+                detail.locator.return_value.count.side_effect = [1, 0]
+                detail.locator.return_value.locator.return_value.count.return_value = 1
+                editor = Mock(url=f"https://fixture.hotjob.cn/t/pb/resumeOperation.html?resumeId={editor_id}")
+                editor.is_closed.return_value = False
+                editor.get_by_text.return_value.first.is_visible.return_value = False
+                browser = types.SimpleNamespace(pages=[detail])
+
+                def import_from_modal(*args):
+                    browser.pages.append(editor)
+                    return "saved"
+
+                save = Mock()
+                with patch("openhaven.generic_apply._hotjob_role_description", return_value="岗位要求"), \
+                     patch("openhaven.generic_apply.reviewed_resume_pdf"), \
+                     patch("openhaven.generic_apply._hotjob_resume_payload"), \
+                     patch("openhaven.generic_apply._import_hotjob_modal_resume", side_effect=import_from_modal), \
+                     patch("openhaven.generic_apply._button", return_value=save), \
+                     patch("openhaven.generic_apply.fill_known_fields"), \
+                     patch("openhaven.generic_apply._missing_required", return_value=[]):
+                    args = (Mock(), browser, detail, detail_url, Mock(), {}, "工程师")
+                    if editor_id == "saved":
+                        result = _prepare_hotjob_resume(*args, playwright=object())
+                        self.assertEqual(result, ("saved", "full"))
+                        save.click.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, HOTJOB_DELIVERY_MISMATCH):
+                            _prepare_hotjob_resume(*args, playwright=object())
+                        save.click.assert_not_called()
+
+    def test_hotjob_delivery_checks_saved_resume_and_job_before_forwarding_request(self) -> None:
+        detail = "https://fixture.hotjob.cn/tenant/pb/posDetail.html?postId=target"
+        for resume_id, post_id in (("old", "target"), ("new", "different")):
+            check = _HotjobDeliveryCheck(detail, "new", "full")
+            route = Mock()
+            route.request.method = "POST"
+            route.request.post_data_json = {"resumeId": resume_id, "postId": post_id}
+            check.check_request(route)
+            route.abort.assert_called_once_with()
+            route.fallback.assert_not_called()
+            self.assertTrue(check.rejected)
+            self.assertFalse(check.sent)
+
+        check = _HotjobDeliveryCheck(detail, "new", "full")
+        route = Mock()
+        route.request.method = "POST"
+        route.request.post_data_json = {"resumeId": "new", "postId": "target"}
+        check.check_request(route)
+        route.fallback.assert_called_once_with()
+        self.assertTrue(check.sent)
+        check.check_request(route)
+        route.abort.assert_called_once_with()
+
     def test_specific_and_broad_roles_are_matched_before_opening_form(self) -> None:
         class StopAfterClick(Exception):
             pass
@@ -223,7 +329,7 @@ class GenericApplyTests(unittest.TestCase):
         self.assertTrue(_try_saved_login(suggested_page))
         self.assertTrue(suggested_page.submit.clicked)
 
-    def test_pauses_for_upload_and_records_only_confirmed_submission(self) -> None:
+    def test_generic_form_cannot_submit_without_a_verified_pdf(self) -> None:
         events = []
         confirm_success = True
         requires_upload = True
@@ -340,13 +446,10 @@ class GenericApplyTests(unittest.TestCase):
                 with patch.dict(sys.modules, {"playwright": types.ModuleType("playwright"),
                                               "playwright.sync_api": fake}):
                     result = run_generic(task, {}, state, Path(directory) / "browser")
-                self.assertEqual(result["status"], "submitted" if confirm_success else "unverified")
-                self.assertEqual(len(state.list_applications()), 1 if confirm_success else 0)
-                if opened_role:
-                    self.assertEqual(state.list_applications()[0].role, opened_role)
-                    self.assertEqual(state.list_applications()[0].application_id, "rec123:工程师")
-                self.assertEqual([item[0] for item in events],
-                                 ["pause", "submit"] if requires_upload else ["submit"])
+                self.assertEqual(result["status"], "failed")
+                self.assertIn("已通过检查的简历", result["detail"])
+                self.assertFalse(state.list_applications())
+                self.assertEqual(events, [])
 
     def test_blank_tab_is_ignored_but_http_page_is_not(self) -> None:
         app = types.SimpleNamespace(url="https://jobs.example/apply", is_closed=lambda: False)

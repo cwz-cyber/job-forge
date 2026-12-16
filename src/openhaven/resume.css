@@ -1,0 +1,75 @@
+.resume-sheet {
+  box-sizing: border-box;
+  width: 595.3pt;
+  min-height: 841.9pt;
+  padding: 30pt;
+  background: #fff;
+  color: #202938;
+  font: 11pt/1.3 "PingFang SC", "Microsoft YaHei", sans-serif;
+  overflow-wrap: anywhere;
+}
+
+.resume-banner {
+  display: flex;
+  align-items: center;
+  gap: 8pt;
+  margin: 0 0 10pt;
+  padding: 3pt 12pt;
+  border-top: 2.5pt solid #10b981;
+  background: #f4f5f6;
+  color: #697280;
+  text-align: center;
+  font: 9pt/14pt Arial, sans-serif;
+  letter-spacing: 1.7pt;
+}
+
+.resume-banner::before, .resume-banner::after {
+  content: '';
+  flex: 1;
+  border-top: 0.5pt solid #d0d8e4;
+}
+
+.resume-sheet h3 {
+  margin: 0 0 4pt;
+  color: #10b981;
+  font-size: 20pt;
+  line-height: 25pt;
+}
+
+.resume-basics { margin-bottom: 6pt; }
+.resume-identity { display: flex; align-items: flex-start; gap: 10pt; }
+.resume-basic-details { flex: 1; min-width: 0; }
+.resume-photo { flex: none; display: block; max-width: 62pt; max-height: 90pt; }
+
+.resume-contact, .resume-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 10pt;
+  margin: 0 0 2pt;
+}
+
+.resume-contact, .resume-direction, .resume-meta { color: #697280; }
+.resume-contact strong, .resume-direction strong { color: #202938; }
+.resume-direction { margin: 0 0 2pt; }
+.resume-section { margin-top: 6pt; }
+.resume-section h4 {
+  display: flex;
+  align-items: baseline;
+  gap: 4pt;
+  margin: 0 0 2pt;
+  border-bottom: 0.5pt solid #c8eedf;
+  font: bold 12pt/1.25 "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.resume-section h4 span { padding: 0 6pt; background: #10b981; color: #fff; }
+.resume-section h4 em { color: #10b981; font: italic 9pt Arial, sans-serif; }
+.resume-section ul { margin: 0; padding-left: 15pt; }
+.resume-section li { margin-bottom: 2pt; white-space: pre-line; }
+.resume-entry + .resume-entry { margin-top: 4pt; }
+.resume-experience .resume-entry + .resume-entry,
+.resume-education .resume-entry + .resume-entry { margin-top: 6pt; }
+.resume-entry-heading { display: grid; grid-template-columns: 210pt 175pt 1fr; margin: 2pt 0; }
+.resume-entry-heading > :last-child { text-align: right; }
+.resume-entry p { margin: 0 0 2pt; white-space: pre-line; }
+.resume-entry-bullet { position: relative; padding-left: 15pt; }
+.resume-entry-bullet::before { content: '•'; position: absolute; left: 4pt; }

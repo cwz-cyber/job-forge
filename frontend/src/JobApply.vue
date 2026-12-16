@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ArrowRight, Bell, Collection, DataAnalysis, House, List, Setting } from '@element-plus/icons-vue'
 import ResumePreview from './ResumePreview.vue'
 
@@ -28,7 +28,15 @@ const resumeOptimizing = ref(false)
 const resumeError = ref('')
 const optimizedResume = ref(null)
 const resumePreviewOpen = ref(false)
+const resumeCheckLabels = { pagination: '一页简历', format: '版式与信息', fullness: '正文与留白', match: '岗位匹配', spelling: '错别字' }
+const resumeCheckStates = { pass: '通过', warning: '待核对', unavailable: '未完成' }
+const resumePdfUrl = computed(() => {
+  if (!optimizedResume.value || !selectedJob.value) return ''
+  const query = new URLSearchParams({ record_id: selectedJob.value.record_id, role: optimizedResume.value.role })
+  return `/api/resumes/optimized.pdf?${query}`
+})
 let resumeRequest = null
+let savedResumeRequest = null
 const resumePreview = computed(() => optimizedResume.value || {
   name: candidateInfo.value.name || '示例姓名',
   phone: candidateInfo.value.name ? candidateInfo.value.phone : '138 0000 0000',
@@ -100,7 +108,7 @@ const taskEvents = computed(() => {
 const stepLabels = {
   prepare: '准备投递', parse_flow: '解析投递流程', read_announcement: '读取公告',
   model_parse: '模型解析', open_site: '打开招聘网站', login: '检查登录', wechat_login: '等待微信扫码',
-  select_role: '确认岗位', open_form: '打开表单', fill_form: '填写资料',
+  select_role: '确认岗位', open_form: '打开表单', fill_form: '填写资料', optimize_resume: '优化简历',
   document_link: '等待登记表链接', download_document: '下载登记表',
   shortlist_roles: '初筛岗位名称', read_role_details: '读取岗位详情', rank_roles: '匹配具体岗位',
   submit: '提交并核对', user_action: '等待用户操作', continue: '继续投递',
@@ -314,7 +322,6 @@ function selectJob(job) {
   resumeJd.value = ''
   resumeJdSource.value = ''
   useSavedRoleDescription(tasks.value[job.record_id])
-  resetResumeResult()
   latestFlowTask.value = null
   fetch(`/api/applications/latest?record_id=${encodeURIComponent(job.record_id)}`)
     .then((response) => response.json())
@@ -346,25 +353,61 @@ function changeResumeTargetRole() {
 function resetResumeResult() {
   resumeRequest?.abort()
   resumeRequest = null
+  savedResumeRequest?.abort()
+  savedResumeRequest = null
   resumeOptimizing.value = false
   resumeError.value = ''
   optimizedResume.value = null
   resumePreviewOpen.value = false
 }
 
+async function loadSavedResume() {
+  const recordId = selectedJob.value?.record_id
+  const role = resumeTargetRole.value.trim()
+  if (!recordId || !role || resumeOptimizing.value) return
+  savedResumeRequest?.abort()
+  const request = new AbortController()
+  savedResumeRequest = request
+  try {
+    const query = new URLSearchParams({ record_id: recordId, role })
+    const response = await fetch(`/api/resumes/optimized?${query}`, { signal: request.signal })
+    const data = await response.json()
+    if (!response.ok) throw new Error(data.error || '读取已保存简历失败')
+    if (!request.signal.aborted) {
+      optimizedResume.value = data.resume
+      resumeError.value = ''
+    }
+  } catch (error) {
+    if (!request.signal.aborted) resumeError.value = error.message || '读取已保存简历失败'
+  } finally {
+    if (savedResumeRequest === request) savedResumeRequest = null
+  }
+}
+
+watch([() => selectedJob.value?.record_id, () => resumeTargetRole.value.trim()], (_scope, _previous, onCleanup) => {
+  resetResumeResult()
+  const timer = setTimeout(loadSavedResume, 200)
+  onCleanup(() => clearTimeout(timer))
+})
+
+function openResumePreview() {
+  resumePreviewOpen.value = true
+  loadSavedResume()
+}
+
 async function generateResume() {
   if (resumeOptimizing.value) return
+  savedResumeRequest?.abort()
   const request = new AbortController()
   resumeRequest = request
   resumeOptimizing.value = true
   resumeError.value = ''
-  optimizedResume.value = null
   try {
     const response = await fetch('/api/resumes/optimize', {
       method: 'POST',
       signal: request.signal,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ role: resumeTargetRole.value.trim(), jd_text: resumeJd.value.trim() }),
+      body: JSON.stringify({ record_id: selectedJob.value.record_id, role: resumeTargetRole.value.trim(), jd_text: resumeJd.value.trim() }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '简历优化失败')
@@ -453,6 +496,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   resumeRequest?.abort()
+  savedResumeRequest?.abort()
   for (const timer of pollTimers.values()) clearTimeout(timer)
 })
 </script>
@@ -582,7 +626,7 @@ onUnmounted(() => {
             <section class="application-flow-result" aria-label="简历优化">
               <div class="application-flow-heading resume-heading">
                 <strong>简历优化</strong>
-                <el-button size="small" @click="resumePreviewOpen = true">预览效果</el-button>
+                <el-button size="small" @click="openResumePreview">预览效果</el-button>
               </div>
               <p v-if="!candidateInfo.resume_filename" class="jobs-warning">请先在<a href="/settings/">个人信息</a>中上传基本简历。</p>
               <form v-else class="resume-optimize-form" @submit.prevent="generateResume">
@@ -592,9 +636,28 @@ onUnmounted(() => {
               </form>
               <p v-if="resumeError" class="jobs-error" role="alert">{{ resumeError }}</p>
               <div v-if="optimizedResume" class="resume-result-actions">
-                <span role="status">已生成「{{ optimizedResume.role }}」简历</span>
+                <span role="status">已保存「{{ optimizedResume.role }}」简历</span>
                 <el-button @click="downloadOptimizedResume">下载 DOCX</el-button>
+                <el-button tag="a" :href="resumePdfUrl" download>下载 PDF</el-button>
               </div>
+              <details v-if="optimizedResume?.quality_check" class="resume-check-report" open>
+                <summary>简历检查 · {{ resumeCheckStates[optimizedResume.quality_check.status] }}</summary>
+                <p v-if="optimizedResume.quality_check.repair_attempts">自动返修 {{ optimizedResume.quality_check.repair_attempts }} 轮</p>
+                <p v-if="optimizedResume.quality_check.stop_reason">{{ optimizedResume.quality_check.stop_reason }}</p>
+                <div v-for="(check, key) in optimizedResume.quality_check.checks" :key="key" class="resume-check-item">
+                  <strong>{{ resumeCheckLabels[key] }} · {{ resumeCheckStates[check.status] }}</strong>
+                  <p>{{ check.message }}</p>
+                  <ul v-if="check.issues?.length || check.matched?.length || check.gaps?.length">
+                    <li v-for="(issue, index) in check.issues" :key="'issue' + index">
+                      {{ typeof issue === 'string' ? issue : '「' + issue.original + '」可核对是否应为「' + issue.suggestion + '」' }}
+                    </li>
+                    <li v-for="(item, index) in check.matched" :key="'matched' + index">
+                      {{ item.requirement }} · 简历依据「{{ item.evidence }}」
+                    </li>
+                    <li v-for="(gap, index) in check.gaps" :key="'gap' + index">简历未体现「{{ gap }}」</li>
+                  </ul>
+                </div>
+              </details>
             </section>
             <form v-if="selectedJob.can_apply" :key="selectedJob.record_id" class="apply-form" @submit.prevent="submitApplication">
               <p class="candidate-info-note">{{ missingInfo.length ? `请先在设置中填写${missingInfo.map((field) => labels[field] || field).join('、')}` : '投递时会自动使用设置中保存的用户信息。' }} <a href="/settings/">编辑用户信息 ↗</a></p>
@@ -616,6 +679,7 @@ onUnmounted(() => {
       <template #footer>
         <el-button @click="resumePreviewOpen = false">关闭</el-button>
         <el-button v-if="optimizedResume" type="primary" @click="downloadOptimizedResume">下载 DOCX</el-button>
+        <el-button v-if="resumePdfUrl" tag="a" :href="resumePdfUrl" download>下载 PDF</el-button>
       </template>
     </el-dialog>
   </section>

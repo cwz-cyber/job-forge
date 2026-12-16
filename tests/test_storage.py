@@ -7,7 +7,7 @@ import os
 import uuid
 from datetime import date
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -16,6 +16,27 @@ from openhaven.storage import ApplicationRecord, JsonStateStore, PostgresStateSt
 
 
 class JsonStateStoreTests(unittest.TestCase):
+    def test_optimized_resume_versions_are_encrypted_and_scoped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            store = JsonStateStore(path)
+            original = {"role": "研发工程师", "name": "申请人", "docx_base64": "first-file"}
+            updated = {**original, "docx_base64": "updated-file"}
+            store.save_optimized_resume("rec1", original)
+            store.save_optimized_resume("rec1", updated)
+
+            restarted = JsonStateStore(path)
+            self.assertEqual(restarted.latest_optimized_resume("rec1", original["role"]), updated)
+            self.assertIsNone(restarted.latest_optimized_resume("rec2", original["role"]))
+            self.assertIsNone(restarted.latest_optimized_resume("rec1", "测试工程师"))
+            text = path.read_text()
+            self.assertNotIn("申请人", text)
+            self.assertNotIn("updated-file", text)
+            versions = json.loads(text)["optimized_resumes"][store.user_id]["rec1"][original["role"]]
+            self.assertEqual(len(versions), 2)
+            restarted._user_id = str(uuid.uuid4())
+            self.assertIsNone(restarted.latest_optimized_resume("rec1", original["role"]))
+
     def test_latest_task_for_record_keeps_parsed_flow(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = JsonStateStore(Path(directory) / "state.json")
@@ -145,6 +166,31 @@ class JsonStateStoreTests(unittest.TestCase):
 
 
 class PostgresStateStoreTests(unittest.TestCase):
+    def test_optimized_resume_uses_encrypted_bytes_in_dedicated_table(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            resume = {"role": "算法岗", "name": "申请人", "sections": [], "docx_base64": "sample-file"}
+            store = PostgresStateStore.__new__(PostgresStateStore)
+            store.database_url = "test"
+            store._profile_key_path = Path(directory) / "profile.key"
+            store._cipher = None
+            store._user_id = str(uuid.uuid4())
+            connect = MagicMock()
+            cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+            store._psycopg = types.SimpleNamespace(connect=connect, Error=RuntimeError)
+
+            store.save_optimized_resume("rec1", resume)
+            query, params = cursor.execute.call_args.args
+            self.assertIn("INSERT INTO optimized_resumes", query)
+            self.assertEqual(params[:3], (uuid.UUID(store.user_id), "rec1", "算法岗"))
+            self.assertNotIn(b"sample-file", params[3])
+
+            cursor.fetchone.return_value = (params[3],)
+            self.assertEqual(store.latest_optimized_resume("rec1", "算法岗"), resume)
+            query, params = cursor.execute.call_args.args
+            self.assertIn("FROM optimized_resumes WHERE user_id = %s AND record_id = %s AND role = %s", query)
+            self.assertIn("ORDER BY id DESC LIMIT 1", query)
+            self.assertEqual(params, (uuid.UUID(store.user_id), "rec1", "算法岗"))
+
     def test_flow_record_preserves_multiple_roles(self) -> None:
         rows = {}
 
@@ -243,6 +289,7 @@ class PostgresStateStoreTests(unittest.TestCase):
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS candidate_info" in query for query, _ in statements))
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS openhaven_users" in query for query, _ in statements))
         self.assertTrue(any("CREATE TABLE IF NOT EXISTS application_flows" in query for query, _ in statements))
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS optimized_resumes" in query for query, _ in statements))
         self.assertTrue(any("REFERENCES openhaven_users(id)" in query for query, _ in statements))
         self.assertTrue(any("WHERE user_id = %s" in query and params for query, params in statements))
         self.assertTrue(any("DROP COLUMN IF EXISTS name" in query for query, _ in statements))

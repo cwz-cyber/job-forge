@@ -4,7 +4,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -542,6 +542,47 @@ class ApplicationTaskTests(unittest.TestCase):
                     contact, None, state, Path(directory) / "browser",
                 )
             self.assertEqual(hospital.call_args.args[-1], contact)
+
+    def test_hospital_attaches_reviewed_resume_and_verifies_it_before_save_and_submit(self) -> None:
+        job = Job("rec123", "云南省第一人民医院", "护士", "https://ynrszp.mvwchina.com/apply",
+                  None, "", "", (), ())
+        task = Mock(job=job, role="护士")
+        page = Mock(url=job.application_url)
+        page.get_by_placeholder.return_value.input_value.return_value = "护士"
+        page.get_by_placeholder.return_value.count.return_value = 0
+        page.get_by_text.return_value.count.return_value = 0
+        field_group = page.locator.return_value.filter.return_value
+        upload = Mock()
+        upload.count.return_value = 1
+        uploaded_items = Mock()
+        field_group.locator.side_effect = {'input[type="file"]': upload,
+                                          ".el-upload-list__item.is-success": uploaded_items}.__getitem__
+        order = []
+
+        def button(*args, name, **kwargs):
+            control = Mock()
+            control.count.return_value = 1
+            control.click.side_effect = lambda: order.append(name)
+            return control
+
+        page.get_by_role.side_effect = button
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("playwright.sync_api.sync_playwright") as start, \
+             patch("openhaven.application_tasks._open_hospital_form"), \
+             patch("openhaven.application_tasks._select_option"), \
+             patch("openhaven.application_tasks._select_hospital_role", return_value="护士"), \
+             patch("openhaven.application_tasks._fill_contact"), \
+             patch("openhaven.application_tasks.attach_reviewed_resume") as attach:
+            playwright = start.return_value.__enter__.return_value
+            playwright.chromium.launch_persistent_context.return_value.pages = [page]
+            attach.return_value.side_effect = lambda: order.append("verify")
+            state = JsonStateStore(Path(directory) / "state.json")
+            result = run_application(task, {}, None, state, Path(directory) / "browser")
+        self.assertEqual(result["status"], "submitted")
+        self.assertEqual(order, ["考生报名", "verify", "编辑/保存", "verify", "提交审核"])
+        task.prepare_application_resume.assert_called_once_with("护士", playwright=playwright)
+        self.assertEqual(attach.call_args.args[:2], (page, upload))
+        self.assertIs(attach.call_args.kwargs["uploaded_items"], uploaded_items)
 
 
 if __name__ == "__main__":

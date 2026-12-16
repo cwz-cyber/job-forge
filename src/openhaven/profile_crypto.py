@@ -56,7 +56,7 @@ class ProfileCipher:
         try:
             return self._fernet.decrypt(value)
         except self._invalid_token as exc:
-            raise ValueError("基本简历无法解密，请检查加密密钥") from exc
+            raise ValueError("简历数据无法解密，请检查加密密钥") from exc
 
     def decrypt_fields(self, token: str) -> dict[str, str]:
         try:

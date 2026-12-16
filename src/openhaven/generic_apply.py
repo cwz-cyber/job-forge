@@ -7,10 +7,12 @@ from contextlib import closing
 from datetime import date
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 from .form_autofill import fill_known_fields
 from .llm import ModelError
+from .resume_check import UNVERIFIED_RESUME
+from .resume_upload import accepted_resume_formats, reviewed_resume_file, reviewed_resume_pdf
 from .role_selection import (
     NoSuitableRole, RoleMatchUncertain, click_role_candidate, is_hotjob_page, match_role, read_role_details,
     role_options, visible_role_candidates,
@@ -23,7 +25,6 @@ NAVIGATION_ENTRY = re.compile(r"^(?:报名入口|网上报名|前往报名|进�
 ROLE_LIST = re.compile(r"^(?:查看职位|查看岗位|岗位列表|职位列表|招聘岗位|招聘职位|校招岗位|在招职位|岗位查询|职位搜索|校园招聘)$")
 ROLE_FIELD = re.compile(r"^(?:请选择)?(?:应聘|申请|投递|报考|招聘)?(?:岗位|职位)(?:名称)?[：:*\s]*$")
 APPLICATION_FIELDS = "input:visible:not([type=hidden]):not([type=file]):not([type=search]), textarea:visible, select:visible"
-SUBMIT = re.compile(r"提交申请|提交简历|确认投递|立即投递|投递简历|提交报名|提交审核|申请职位|^提交$")
 SUCCESS = re.compile(r"(?:^|\n)\s*(?:投递成功|申请成功|提交成功|提交完成|报名成功|已投递|已报名|问卷已提交|答卷已提交|感谢参与|感谢填写)\s*(?:\n|$)")
 LOGIN_PATH = re.compile(r"/(?:login|signin|sign-in|register|signup)(?:/|$)", re.I)
 HOTJOB_WECHAT = ".login-reg-modal:visible .wx-scan-login:visible"
@@ -37,6 +38,14 @@ HOTJOB_SUCCESS_MODAL = ".successModal:visible .success-left-wrap .tit:visible"
 HOTJOB_SUCCESS = re.compile(r"^(?:投递成功|申请成功|简历投递成功)[！!。]?$")
 HOTJOB_NEXT = re.compile(r"^(?:确认并下一步|下一步)$")
 HOTJOB_SUBMIT = re.compile(r"^(?:确认提交|确认投递|完成投递|提交申请|立即投递|投递简历|投递|提交)$")
+HOTJOB_CREATE_FULL_RESUME = re.compile(r"^创建完整简历$")
+HOTJOB_CREATE_RESUME = re.compile(r"^创建(?:完整|快捷)?简历$")
+HOTJOB_SAVE_RESUME = re.compile(r"^(?:保存|保存简历|保存并完成|完成)$")
+HOTJOB_RESUME_SAVED = re.compile(r"简历已保存|保存成功|简历创建成功")
+HOTJOB_RESUME_UPLOAD = ".upload-file-wrap:visible"
+HOTJOB_EDITOR_UPLOAD = ".uploadResumeCon .uploadDragResume:visible"
+HOTJOB_REPLACE_RESUME = re.compile(r"上传新简历将替换现有简历内容|上傳新簡歷將替換現有簡歷內容")
+HOTJOB_DELIVERY_MISMATCH = "Hotjob 选择的岗位或简历版本与已核验记录不一致，已停止自动投递"
 FIELDS = {
     "name": re.compile(r"姓名|真实姓名|full.?name|^name$", re.I),
     "email": re.compile(r"邮箱|电子邮件|e.?mail", re.I),
@@ -220,6 +229,7 @@ def _entry(page: Any, pattern: re.Pattern[str] = ENTRY, *, links_only: bool = Fa
         entry = page.locator(HOTJOB_ENTRY)
         if _visible_one(entry) and ENTRY.search(entry.inner_text()) and entry.is_enabled():
             return entry
+        return None
     matches = []
     for kind in (("link",) if links_only else ("button", "link")):
         locator = page.get_by_role(kind, name=pattern)
@@ -239,6 +249,241 @@ def _hotjob_login_ready(page: Any, host: str) -> bool:
 def _hotjob_success_visible(page: Any, *, after_submit: bool = False) -> bool:
     return (bool(page.locator(HOTJOB_SUCCESS_MODAL).count()) or page.get_by_text(HOTJOB_SUCCESS).first.is_visible()
             or bool(after_submit and page.locator(HOTJOB_LOGOUT).count() and page.locator(HOTJOB_APPLIED).count()))
+
+
+def _hotjob_resume_editor(page: Any, detail_url: str) -> bool:
+    target, detail = urlparse(page.url), urlparse(detail_url)
+    resume_role = parse_qs(target.query).get("pid")
+    detail_role = parse_qs(detail.query).get("postId")
+    return (target.scheme == "https" and target.netloc == detail.netloc
+            and target.path == detail.path.rsplit("/", 1)[0] + "/resumeOperation.html"
+            and (not resume_role or not detail_role or resume_role == detail_role))
+
+
+def _hotjob_role_description(task: Any, page: Any, role: str) -> str:
+    modules = page.locator(".pos-detail-bd .post-detail__module:visible").filter(
+        has=page.locator(".detail"), has_not=page.locator(".site-item"))
+    description = "\n".join(text.strip() for text in modules.all_inner_texts() if text.strip())
+    return description or task.target_role_descriptions.get(role, "")
+
+
+def _hotjob_resume_payload(resume: dict[str, Any], role: str, upload: Any, field: Any) -> dict[str, Any]:
+    formats = accepted_resume_formats(field.get_attribute("accept") or "", upload.inner_text())
+    if not formats:
+        raise ValueError("招聘网站要求的简历格式暂不支持自动转换，已停止自动投递")
+    return reviewed_resume_file(resume, formats, role)
+
+
+def _hotjob_upload_file(task: Any, field: Any, payload: dict[str, Any]) -> None:
+    task.check_cancelled()
+    file_format = Path(payload["name"]).suffix[1:].upper()
+    task.set_step("fill_form", f"正在导入已核验的 {file_format} 简历")
+    field.set_input_files(payload, timeout=4000)
+
+
+def _hotjob_upload_response(response: Any, detail_url: str, path: str) -> bool:
+    url = urlparse(response.url)
+    return (response.request.method == "POST" and url.scheme == "https"
+            and url.netloc == urlparse(detail_url).netloc and url.path.startswith(path))
+
+
+def _import_hotjob_modal_resume(task: Any, page: Any, detail_url: str, field: Any, payload: dict[str, Any]) -> str:
+    from playwright.sync_api import Error as PlaywrightError
+
+    try:
+        with page.expect_response(
+            lambda response: _hotjob_upload_response(response, detail_url, "/resume/upload/file/save/"), timeout=180000,
+        ) as uploaded:
+            _hotjob_upload_file(task, field, payload)
+        response = uploaded.value
+        result = response.json() if response.ok else {}
+    except (PlaywrightError, ValueError):
+        task.check_cancelled()
+        raise ValueError("Hotjob 未确认保存上传的简历，已停止自动投递") from None
+    if not isinstance(result, dict) or str(result.get("state")) != "200":
+        raise ValueError("Hotjob 未确认保存上传的简历，已停止自动投递")
+    data = result.get("data")
+    resume_id = data.get("resumeId") if isinstance(data, dict) else None
+    if not isinstance(resume_id, (str, int)) or isinstance(resume_id, bool) or not resume_id:
+        raise ValueError("Hotjob 未返回本次上传的简历 ID，已停止自动投递")
+    return str(resume_id)
+
+
+def _import_hotjob_editor_resume(task: Any, editor: Any, detail_url: str, upload: Any, field: Any,
+                                 payload: dict[str, Any]) -> None:
+    from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
+
+    try:
+        with editor.expect_response(
+            lambda response: _hotjob_upload_response(response, detail_url, "/wecruit/resume/upload/file/"), timeout=45000,
+        ) as imported:
+            _hotjob_upload_file(task, field, payload)
+            confirm = editor.locator(".upload-status-modal .confirm-wrap:visible").filter(has_text=HOTJOB_REPLACE_RESUME)
+            try:
+                confirm.wait_for(state="visible", timeout=2500)
+            except PlaywrightTimeout:
+                pass
+            else:
+                proceed = _button(confirm, re.compile(r"^(?:继续|繼續)$"))
+                if proceed is None:
+                    raise ValueError("未找到 Hotjob 的简历替换确认按钮，已停止自动投递")
+                task.check_cancelled()
+                proceed.click(timeout=4000)
+        response = imported.value
+        try:
+            result = response.json() if response.ok else {}
+        except ValueError:
+            result = {}
+        parsed = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(parsed, dict) or str(result.get("state")) != "200" or not parsed.get("resumeDetail"):
+            raise ValueError("Hotjob 未确认解析这份简历，已停止自动投递")
+        upload.locator(".resumeFileName").filter(has_text=re.compile(rf"^{re.escape(payload['name'])}$")).wait_for(
+            state="visible", timeout=8000)
+        editor.wait_for_load_state("networkidle", timeout=10000)
+    except (PlaywrightError, TypeError):
+        task.check_cancelled()
+        raise ValueError("Hotjob 未确认将本次上传的简历导入编辑页，已停止自动投递") from None
+    if not _hotjob_resume_editor(editor, detail_url):
+        raise ValueError(UNVERIFIED_RESUME)
+
+
+def _prepare_hotjob_resume(task: Any, browser: Any, page: Any, detail_url: str, action: Any,
+                           contact: dict[str, Any], role: str, *, playwright: Any) -> tuple[str, str]:
+    from playwright.sync_api import Error as PlaywrightError, TimeoutError as PlaywrightTimeout
+
+    if not parse_qs(urlparse(detail_url).query).get("postId"):
+        raise ValueError(UNVERIFIED_RESUME)
+    description = _hotjob_role_description(task, page, role)
+    if not description.strip():
+        raise ValueError(f"未读取到“{role}”的岗位职责或任职要求")
+    task.set_step("optimize_resume", f"正在查找并检查“{role}”的投递简历")
+    resume = task.optimize_resume(role, description[:50000], playwright=playwright)
+    reviewed_resume_pdf(resume, role)
+    task.check_cancelled()
+    if page.is_closed() or page.url != detail_url:
+        raise ValueError(UNVERIFIED_RESUME)
+    existing = {tab: tab.url for tab in browser.pages if not tab.is_closed()}
+    if action is not None:
+        action.click(timeout=4000)
+    uploaded_id = ""
+    editor_seen = False
+    deadline = time.monotonic() + 12
+    while time.monotonic() < deadline:
+        task.check_cancelled()
+        for editor in reversed(browser.pages):
+            if (editor.is_closed() or not _hotjob_resume_editor(editor, detail_url)
+                    or (existing.get(editor) == editor.url and editor.opener() != page)):
+                continue
+            editor_seen = True
+            if uploaded_id:
+                if parse_qs(urlparse(editor.url).query).get("resumeId") != [uploaded_id]:
+                    raise ValueError(HOTJOB_DELIVERY_MISMATCH)
+            else:
+                upload = editor.locator(HOTJOB_EDITOR_UPLOAD)
+                if not _visible_one(upload):
+                    continue
+                field = upload.locator("input[type=file]")
+                if field.count() != 1 or not field.is_enabled():
+                    continue
+                editor_url = editor.url
+                payload = _hotjob_resume_payload(resume, role, upload, field)
+                if editor.url != editor_url:
+                    raise ValueError(UNVERIFIED_RESUME)
+                _import_hotjob_editor_resume(task, editor, detail_url, upload, field, payload)
+            try:
+                editor.locator(APPLICATION_FIELDS).first.wait_for(state="visible", timeout=12000)
+            except PlaywrightTimeout:
+                raise ValueError("简历编辑表单尚未加载，已停止自动投递") from None
+            if not _hotjob_resume_editor(editor, detail_url):
+                raise ValueError(UNVERIFIED_RESUME)
+            editor.bring_to_front()
+            fill_known_fields(editor, contact)
+            save = _button(editor, HOTJOB_SAVE_RESUME)
+            missing = _missing_required(editor, resume_editor=True)
+            if missing:
+                raise ValueError("招聘网站的简历编辑器缺少必填项（" + "、".join(missing[:6]) + "），已停止自动投递")
+            saved = editor.get_by_text(HOTJOB_RESUME_SAVED).first
+            if save is None or saved.is_visible():
+                raise ValueError(UNVERIFIED_RESUME)
+            task.check_cancelled()
+            save.click(timeout=4000)
+            try:
+                saved.wait_for(state="visible", timeout=5000)
+            except PlaywrightError:
+                task.check_cancelled()
+                raise ValueError("招聘网站未确认保存导入的简历，已停止自动投递") from None
+            params = parse_qs(urlparse(editor.url).query)
+            resume_id = params.get("resumeId", [""])[0]
+            if not _hotjob_resume_editor(editor, detail_url) or not resume_id:
+                raise ValueError("未能确认 Hotjob 保存后的在线简历版本，已停止自动投递")
+            if uploaded_id and resume_id != uploaded_id:
+                raise ValueError(HOTJOB_DELIVERY_MISMATCH)
+            task.set_step("fill_form", "已确认 Hotjob 保存本次导入的简历")
+            return resume_id, "fast" if params.get("quickResume") == ["true"] else "full"
+        if not uploaded_id and not page.is_closed() and page.url == detail_url:
+            upload = page.locator(HOTJOB_RESUME_UPLOAD)
+            if _visible_one(upload):
+                if page.locator(".agreementUploadCon:visible input[type=checkbox]:not(:checked)").count():
+                    task.pause("招聘网站需要确认简历上传声明。请阅读并按需确认，完成后点继续")
+                    if page.locator(".agreementUploadCon:visible input[type=checkbox]:not(:checked)").count():
+                        raise ValueError(UNVERIFIED_RESUME)
+                    deadline = time.monotonic() + 12
+                    continue
+                field = upload.locator("input[type=file]")
+                if field.count() == 1 and field.is_enabled():
+                    payload = _hotjob_resume_payload(resume, role, upload, field)
+                    if page.url != detail_url:
+                        raise ValueError(UNVERIFIED_RESUME)
+                    uploaded_id = _import_hotjob_modal_resume(task, page, detail_url, field, payload)
+                    deadline = time.monotonic() + 40
+        browser_page = page if not page.is_closed() else next((tab for tab in browser.pages if not tab.is_closed()), None)
+        if browser_page is None:
+            break
+        browser_page.wait_for_timeout(250)
+    if editor_seen and not uploaded_id:
+        raise ValueError("Hotjob 在线简历编辑页未提供可用的简历导入入口，已停止自动投递")
+    raise ValueError(UNVERIFIED_RESUME)
+
+
+class _HotjobDeliveryCheck:
+    def __init__(self, detail_url: str, resume_id: str, resume_type: str) -> None:
+        detail = urlparse(detail_url)
+        self.pattern = re.compile(rf"^https://{re.escape(detail.netloc)}/delivery/resume/[^/?#]+(?:\?.*)?$")
+        self.post_id = parse_qs(detail.query)["postId"][0]
+        self.resume_id = resume_id
+        self.resume_type = resume_type
+        self.sent = False
+        self.rejected = False
+
+    def check_request(self, route: Any) -> None:
+        from playwright.sync_api import Error as PlaywrightError
+
+        if route.request.method != "POST":
+            route.fallback()
+            return
+        if self.sent or self.rejected:
+            route.abort()
+            return
+        try:
+            data = route.request.post_data_json
+        except (ValueError, TypeError, PlaywrightError):
+            data = None
+        if (isinstance(data, dict) and str(data.get("resumeId")) == self.resume_id
+                and str(data.get("postId")) == self.post_id):
+            self.sent = True
+            route.fallback()
+            return
+        self.rejected = True
+        route.abort()
+
+    def select_resume_type(self, delivery: Any) -> None:
+        options = delivery.locator(".resumeSelect:visible input[type=radio]")
+        if options.count():
+            selected = delivery.locator(f'.resumeSelect:visible input[type=radio][value="{self.resume_type}"]')
+            if selected.count() != 1:
+                raise ValueError("Hotjob 当前投递窗口未提供刚保存的简历类型，已停止自动投递")
+            if not selected.is_checked():
+                selected.check(timeout=4000)
 
 
 def _form_role_selector(page: Any) -> Any | None:
@@ -290,17 +535,25 @@ def _fill_contact(page: Any, contact: dict[str, Any]) -> None:
                 break
 
 
-def _missing_required(page: Any) -> list[str]:
+def _missing_required(page: Any, *, resume_editor: bool = False) -> list[str]:
     missing = []
-    fields = page.locator("input[required], select[required], textarea[required], [aria-required=true]")
+    required = "input[required], select[required], textarea[required]"
+    fields = page.locator(required + (", input[aria-required=true], select[aria-required=true], "
+                                     "textarea[aria-required=true]" if resume_editor else ", [aria-required=true]"))
     for index in range(min(fields.count(), 50)):
         field = fields.nth(index)
         if not field.is_visible():
             continue
         kind = (field.get_attribute("type") or "").lower()
-        if kind == "file":
+        if resume_editor and not field.is_enabled():
             continue
-        if kind in {"checkbox", "radio"}:
+        if kind == "file" and not resume_editor:
+            continue
+        if resume_editor and kind == "radio":
+            empty = field.evaluate("""field => !field.checked && (!field.name ||
+                ![...document.getElementsByName(field.name)].some(option =>
+                  option.type === 'radio' && option.form === field.form && option.checked))""")
+        elif kind in {"checkbox", "radio"}:
             empty = not field.is_checked()
         else:
             empty = not field.input_value().strip()
@@ -346,12 +599,13 @@ def run_generic(task: Any, contact: dict[str, Any],
                 page.goto(recent_form[0] if recent_form else job.application_url,
                           wait_until="domcontentloaded")
             report("open_site", "已打开招聘网站，正在检查页面")
-            manual_upload = False
-            manual_submit = False
             entry_opened = False
             role_confirmed = False
             role_clicked = False
             selected_form = None
+            hotjob_job_page = None
+            reviewed_scope = None
+            delivery_check = None
             visited_entries = set()
             role = getattr(task, "opened_role", "") or requested_role
             saved_roles = getattr(task, "target_roles", None) or [getattr(task, "target_role", "")]
@@ -359,7 +613,10 @@ def run_generic(task: Any, contact: dict[str, Any],
             shortlist = getattr(task, "shortlist_roles", None)
             while True:
                 task.check_cancelled()
-                page = _active_page(browser, page)
+                if delivery_check is not None and delivery_check.rejected:
+                    return {"status": "failed", "detail": HOTJOB_DELIVERY_MISMATCH}
+                page = (hotjob_job_page if hotjob_job_page is not None and not hotjob_job_page.is_closed()
+                        else _active_page(browser, page))
                 parsed = urlparse(page.url)
                 if parsed.scheme != "https":
                     task.pause("当前页面不是 HTTPS；请在安全的招聘页面完成投递后继续")
@@ -409,8 +666,6 @@ def run_generic(task: Any, contact: dict[str, Any],
                     continue
                 if _restore_tupu_draft(page):
                     continue
-                if manual_submit and _success(page):
-                    break
                 selector = _form_role_selector(page)
                 if selector is not None and selected_form != (page, page.url):
                     report("rank_roles", "正在匹配表单中的可选岗位")
@@ -525,6 +780,10 @@ def run_generic(task: Any, contact: dict[str, Any],
                         role_confirmed = True
                     role_clicked = False
                     continue
+                if any(item.application_id.startswith(f"{job.record_id}:")
+                       and item.role == role and item.status == "已投递"
+                       for item in state.list_applications()):
+                    return {"status": "already_submitted"}
                 delivery = None
                 if hotjob_detail:
                     if _hotjob_success_visible(page):
@@ -535,11 +794,42 @@ def run_generic(task: Any, contact: dict[str, Any],
                     dialog = page.locator(HOTJOB_DELIVERY)
                     if _visible_one(dialog):
                         delivery = dialog
-                        if dialog.locator(".resumeEmpty:visible").count():
-                            task.pause("请在招聘网站创建或完善简历，完成后点继续自动投递")
+                        empty = dialog.locator(".resumeEmpty:visible")
+                        incomplete = dialog.locator(".resumeCon .contentTitle-complete:visible").filter(
+                            has_text="不符合投递要求")
+                        if reviewed_scope != (page.url, role):
+                            detail_url = page.url
+                            if empty.count():
+                                action = (_button(empty, HOTJOB_CREATE_FULL_RESUME)
+                                          or _button(empty, HOTJOB_CREATE_RESUME))
+                            else:
+                                edit = dialog.locator(".resumeCon .resumeEdit p:visible")
+                                action = edit if _visible_one(edit) else None
+                            if action is None and not _visible_one(page.locator(HOTJOB_RESUME_UPLOAD)):
+                                return {"status": "failed", "detail": UNVERIFIED_RESUME}
+                            report("fill_form", "正在准备当前岗位的投递简历")
+                            editor_resume = _prepare_hotjob_resume(task, browser, page, detail_url, action, contact, role,
+                                                                  playwright=playwright)
+                            if delivery_check is not None:
+                                browser.unroute(delivery_check.pattern, delivery_check.check_request)
+                            delivery_check = _HotjobDeliveryCheck(detail_url, *editor_resume)
+                            browser.route(delivery_check.pattern, delivery_check.check_request)
+                            reviewed_scope = (detail_url, role)
+                            task.check_cancelled()
+                            if page.is_closed() or page.url != detail_url:
+                                page = browser.new_page()
+                                page.goto(detail_url, wait_until="domcontentloaded")
+                            else:
+                                page.reload(wait_until="domcontentloaded")
+                            hotjob_job_page = page
+                            entry_opened = False
                             continue
+                        if delivery_check is not None:
+                            delivery_check.select_resume_type(dialog)
+                        if empty.count() or incomplete.count():
+                            return {"status": "failed", "detail": "网站仍显示简历不符合投递要求，已停止自动投递"}
                 if delivery is None and not entry_opened and not page.locator(APPLICATION_FIELDS).count():
-                    entry = _entry(page)
+                    entry = _entry(page) if hotjob_detail else _entry(page, links_only=True)
                     if entry is not None:
                         report("open_form", "正在打开投递表单")
                         entry.click()
@@ -555,19 +845,10 @@ def run_generic(task: Any, contact: dict[str, Any],
                 if hotjob_detail and delivery is None:
                     task.pause("请在招聘网站打开该岗位的投递表单，显示后点继续自动投递")
                     continue
-                if any(item.application_id.startswith(f"{job.record_id}:")
-                       and item.role == role and item.status == "已投递"
-                       for item in state.list_applications()):
-                    return {"status": "already_submitted"}
+                if delivery is None or reviewed_scope != (page.url, role):
+                    return {"status": "failed", "detail": UNVERIFIED_RESUME}
                 report("fill_form", "正在识别并填写资料字段")
                 fill_known_fields(page, contact)
-                uploads = page.locator("input[type=file]")
-                if uploads.count() and not manual_upload:
-                    if _restore_tupu_draft(page):
-                        continue
-                    task.pause("请在招聘网站手动上传所需文件，完成后点继续")
-                    manual_upload = True
-                    continue
                 missing = _missing_required(page)
                 if missing:
                     task.pause("请填写必填项：" + "、".join(missing[:8]) + "；完成后点继续")
@@ -575,23 +856,25 @@ def run_generic(task: Any, contact: dict[str, Any],
                 next_step = _button(delivery, HOTJOB_NEXT) if delivery is not None else None
                 if next_step is not None:
                     before = delivery.inner_text()
+                    task.check_cancelled()
                     next_step.click()
                     try:
                         page.wait_for_function("text => document.querySelector('.deliveryModal')?.innerText !== text",
                                                arg=before, timeout=10000)
                     except Exception:
                         task.check_cancelled()
+                        if delivery_check is not None and delivery_check.rejected:
+                            return {"status": "failed", "detail": HOTJOB_DELIVERY_MISMATCH}
                         task.pause("招聘网站没有进入投递的下一步，请检查当前步骤的资料，完成后点继续")
                     continue
-                submit = _button(delivery, HOTJOB_SUBMIT) if delivery is not None else _button(page, SUBMIT)
+                submit = _button(delivery, HOTJOB_SUBMIT)
                 if submit is None:
-                    task.pause("请核对全部必填项并在招聘网站手动提交，看到成功结果后点继续")
-                    manual_submit = True
-                    continue
+                    return {"status": "failed", "detail": "未找到唯一可用的投递按钮，已停止自动投递"}
                 task.check_cancelled()
                 report("submit", "正在点击招聘网站的投递按钮并核对结果")
                 submit.click()
-                page = _active_page(browser, page)
+                if hotjob_job_page is None or page.is_closed():
+                    page = _active_page(browser, page)
                 try:
                     if hotjob_detail and is_hotjob_page(page.url, "posDetail"):
                         page.get_by_text(HOTJOB_SUCCESS).or_(page.locator(f"{HOTJOB_APPLIED}, {HOTJOB_SUCCESS_MODAL}")).first.wait_for(
@@ -603,6 +886,8 @@ def run_generic(task: Any, contact: dict[str, Any],
                             state="visible", timeout=15000
                         )
                 except Exception:
+                    if delivery_check is not None and delivery_check.rejected:
+                        return {"status": "failed", "detail": HOTJOB_DELIVERY_MISMATCH}
                     return {"status": "unverified", "detail": "已点击投递，但未确认成功；请在招聘网站核实"}
                 if _success(page):
                     break
@@ -610,6 +895,8 @@ def run_generic(task: Any, contact: dict[str, Any],
         finally:
             browser.close()
 
+    if delivery_check is not None and not delivery_check.sent:
+        return {"status": "unverified", "detail": "未确认 Hotjob 的投递请求使用已核验的简历版本"}
     state.upsert_application(ApplicationRecord(
         application_id=application_id, company=job.company, role=role,
         jd_link=job.announcement_url, applied_at=date.today().isoformat(),

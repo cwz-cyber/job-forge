@@ -11,6 +11,8 @@ from urllib.parse import urlparse
 
 from .lark_jobs import Job
 from .llm import ModelError
+from .resume_check import UNVERIFIED_RESUME
+from .resume_upload import attach_reviewed_resume
 from .role_selection import NoSuitableRole, match_role, role_options
 from .storage import ApplicationRecord, JsonStateStore
 
@@ -24,6 +26,8 @@ class SiteConfig:
     success_selector: str
     role_selector: str | None = None
     job_specific_link: bool = False
+    job_description_selector: str = ""
+    file_success_selector: str = ""
 
     @classmethod
     def from_file(cls, path: str | Path) -> "SiteConfig":
@@ -49,6 +53,8 @@ class SiteConfig:
             success_selector=str(value["success_selector"]),
             role_selector=value.get("role_selector"),
             job_specific_link=bool(value.get("job_specific_link", False)),
+            job_description_selector=str(value.get("job_description_selector") or ""),
+            file_success_selector=str(value.get("file_success_selector") or ""),
         )
 
 
@@ -96,6 +102,38 @@ def _select_configured_role(selector: Any, requested: str, saved: Sequence[str],
                 return chosen.strip()
 
 
+def _configured_role_identity(page: Any, site: SiteConfig, role: str) -> str:
+    error = "招聘表单中的岗位已变化或无法确认，已停止自动投递"
+    role_fields = [page.locator(key) for key, value in site.fields.items() if value == "role"]
+    if any(field.count() != 1 or field.input_value().strip() != role for field in role_fields):
+        raise ValueError(error)
+    if not site.role_selector:
+        return role
+    selector = page.locator(site.role_selector)
+    count = selector.count()
+    if count == 0 and role_fields:
+        return role
+    if count != 1:
+        raise ValueError(error)
+    identity = selector.evaluate(r"""(control, role) => {
+        const native = control.tagName === 'SELECT';
+        const selected = native ? control.selectedOptions : control.querySelectorAll(
+            '[aria-selected=true], [aria-checked=true], [aria-pressed=true], input:checked, ' +
+            '.is-selected, .selected, .is-active, .active'
+        );
+        if (selected.length !== 1) return null;
+        const item = selected[0];
+        const title = native ? item.label : (item.labels?.[0]?.innerText || item.innerText);
+        if (title.trim().replace(/\s+/g, ' ') !== role.trim().replace(/\s+/g, ' ')) return null;
+        if (native && !item.value) return null;
+        return JSON.stringify([control.tagName, item.value, item.dataset.id, item.dataset.value,
+                               item.dataset.roleId, item.dataset.jobId, item.id]);
+    }""", role)
+    if not identity:
+        raise ValueError(error)
+    return identity
+
+
 def apply_job(
     job: Job,
     role: str,
@@ -109,6 +147,7 @@ def apply_job(
     rank_roles: Callable[[list[dict[str, str]]], dict[str, Any]] | None = None,
     saved_roles: Sequence[str] = (),
     on_role_selected: Callable[[str], None] | None = None,
+    prepare_resume: Callable[..., dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     if not job.application_url:
         raise ValueError("此记录没有可用的投递链接")
@@ -127,7 +166,6 @@ def apply_job(
     for record in state.list_applications():
         if record.application_id == application_id and record.status == "已投递":
             return {"status": "already_submitted", "company": job.company, "role": role}
-
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -157,6 +195,7 @@ def apply_job(
                 role = _select_configured_role(page.locator(site.role_selector), role,
                                                saved_roles, rank_roles, pause_for_upload)
                 _check_host(page.url, site.hosts)
+                application_id = f"{job.record_id}:{role}"
                 if any(item.application_id.startswith(f"{job.record_id}:") and item.role == role
                        and item.status == "已投递" for item in state.list_applications()):
                     return {"status": "already_submitted", "company": job.company, "role": role}
@@ -169,12 +208,35 @@ def apply_job(
                     raise RuntimeError(f"表单字段不唯一或不存在：{selector}")
                 field.fill(str(values[key]))
             file_input = page.locator(site.file_selector or "input[type=file]")
-            if file_input.count():
+            verify_resume = None
+            role_identity = _configured_role_identity(page, site, role)
+            form_url = page.url
+
+            def verify_role() -> None:
+                if page.url != form_url:
+                    raise ValueError(UNVERIFIED_RESUME)
+                if _configured_role_identity(page, site, role) != role_identity:
+                    raise ValueError("招聘表单中的岗位已变化，已停止自动投递")
+
+            if prepare_resume is not None:
+                if file_input.count() != 1:
+                    raise ValueError("未找到唯一可用的简历上传字段，请核对招聘站点配置")
+                description = ""
+                if site.job_description_selector:
+                    description = "\n".join(page.locator(site.job_description_selector).all_inner_texts()).strip()
+                reviewed = prepare_resume(role, description, playwright=playwright)
+                if check_cancelled:
+                    check_cancelled()
+                verify_role()
+                uploaded_items = page.locator(site.file_success_selector) if site.file_success_selector else None
+                verify_resume = attach_reviewed_resume(page, file_input, reviewed, role,
+                                                       uploaded_items=uploaded_items, before_upload=verify_role)
+            elif file_input.count():
                 if pause_for_upload:
-                    pause_for_upload("请在招聘网站手动上传简历及所需附件，完成后点继续")
+                    pause_for_upload("请在招聘网站手动上传 PDF 版简历及所需附件，完成后点继续")
                 else:
                     try:
-                        input("请在招聘网站手动上传简历及所需附件，完成后按回车继续：")
+                        input("请在招聘网站手动上传 PDF 版简历及所需附件，完成后按回车继续：")
                     except EOFError as exc:
                         raise RuntimeError("简历上传需要交互终端") from exc
             submit = page.locator(site.submit_selector)
@@ -184,6 +246,9 @@ def apply_job(
                 raise RuntimeError("提交前已出现成功提示，请检查 success_selector")
             if check_cancelled:
                 check_cancelled()
+            if verify_resume is not None:
+                verify_resume()
+            verify_role()
             submit.click()
             try:
                 page.locator(site.success_selector).wait_for(state="visible", timeout=15000)

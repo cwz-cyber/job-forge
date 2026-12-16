@@ -135,6 +135,25 @@ class JsonStateStore:
     def remove_resume_file(self) -> None:
         self._resume_file_path().unlink(missing_ok=True)
 
+    def _encrypt_optimized_resume(self, resume: dict[str, Any]) -> bytes:
+        return self._profile_cipher().encrypt_bytes(json.dumps(resume, ensure_ascii=False).encode("utf-8"))
+
+    def _decrypt_optimized_resume(self, token: bytes) -> dict[str, Any]:
+        return json.loads(self._profile_cipher(False).decrypt_bytes(token))
+
+    def save_optimized_resume(self, record_id: str, resume: dict[str, Any]) -> None:
+        token = self._encrypt_optimized_resume(resume).decode("ascii")
+        with self._lock:
+            data = self._read()
+            records = data.setdefault("optimized_resumes", {}).setdefault(self.user_id, {})
+            records.setdefault(record_id, {}).setdefault(resume["role"], []).append(token)
+            self._write(data)
+
+    def latest_optimized_resume(self, record_id: str, role: str) -> dict[str, Any] | None:
+        records = self._read().get("optimized_resumes", {}).get(self.user_id, {})
+        versions = records.get(record_id, {}).get(role, [])
+        return self._decrypt_optimized_resume(versions[-1].encode("ascii")) if versions else None
+
     def get_confirmed_context(self, application_id: str | None) -> dict[str, Any]:
         if not application_id:
             return {}
@@ -402,6 +421,17 @@ class PostgresStateStore(JsonStateStore):
                     "updated_at timestamptz NOT NULL DEFAULT now(), "
                     "PRIMARY KEY (record_id, application_url))"
                 )
+                cursor.execute(
+                    "CREATE TABLE IF NOT EXISTS optimized_resumes ("
+                    "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, "
+                    "user_id uuid NOT NULL REFERENCES openhaven_users(id), "
+                    "record_id text NOT NULL, role text NOT NULL, encrypted_data bytea NOT NULL, "
+                    "created_at timestamptz NOT NULL DEFAULT now())"
+                )
+                cursor.execute(
+                    "CREATE INDEX IF NOT EXISTS optimized_resumes_lookup "
+                    "ON optimized_resumes (user_id, record_id, role, id DESC)"
+                )
                 cursor.execute("SELECT to_regclass('application_tasks'), to_regclass('article_read_tasks')")
                 application_table, article_table = cursor.fetchone()
                 if application_table:
@@ -445,6 +475,33 @@ class PostgresStateStore(JsonStateStore):
                     (uuid.UUID(self.user_id), token),
                 )
         return info
+
+    def save_optimized_resume(self, record_id: str, resume: dict[str, Any]) -> None:
+        token = self._encrypt_optimized_resume(resume)
+        try:
+            with self._psycopg.connect(self.database_url) as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "INSERT INTO optimized_resumes (user_id, record_id, role, encrypted_data) "
+                        "VALUES (%s, %s, %s, %s)",
+                        (uuid.UUID(self.user_id), record_id, resume["role"], token),
+                    )
+        except self._psycopg.Error as exc:
+            raise RuntimeError("无法将优化简历保存到数据库") from exc
+
+    def latest_optimized_resume(self, record_id: str, role: str) -> dict[str, Any] | None:
+        try:
+            with self._psycopg.connect(self.database_url) as connection:
+                with connection.cursor() as cursor:
+                    cursor.execute(
+                        "SELECT encrypted_data FROM optimized_resumes "
+                        "WHERE user_id = %s AND record_id = %s AND role = %s ORDER BY id DESC LIMIT 1",
+                        (uuid.UUID(self.user_id), record_id, role),
+                    )
+                    row = cursor.fetchone()
+        except self._psycopg.Error as exc:
+            raise RuntimeError("无法从数据库读取优化简历") from exc
+        return self._decrypt_optimized_resume(bytes(row[0])) if row else None
 
     def _read(self) -> dict[str, Any]:
         with self._psycopg.connect(self.database_url) as connection:

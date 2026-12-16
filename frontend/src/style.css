@@ -97,6 +97,10 @@
 .resume-heading .el-button span{color:inherit;font-size:inherit}
 .resume-result-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;margin-top:16px}
 .resume-result-actions .el-button{margin-left:0}
+.resume-check-report{margin-top:14px;padding:10px 12px;border:1px solid #e4eaf2;border-radius:8px}
+.resume-check-report summary{cursor:pointer;font-weight:600}
+.resume-check-item{margin-top:8px;overflow-wrap:anywhere}
+.resume-check-item p,.resume-check-item ul{margin:3px 0 0}
 .settings-resume-photo{display:flex;align-items:center;gap:12px}
 .settings-resume-photo img{max-width:64px;max-height:80px}
 @media(max-width:700px){.wechat-read-form{flex-wrap:wrap}.wechat-read-form input{flex-basis:100%}}

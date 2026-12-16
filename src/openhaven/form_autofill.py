@@ -26,7 +26,7 @@ FIELD_PATTERNS = (
     ("political_status", r"政治面貌"),
     ("gender", r"性别"),
     ("ethnicity", r"民族"),
-    ("phone", r"手机号|手机号码|联系电话|联系方式|phone|mobile"),
+    ("phone", r"手机号|手机号码|移动电话|联系电话|联系方式|phone|mobile"),
     ("email", r"邮箱|电子邮件|e.?mail"),
     ("name", r"真实姓名|姓名|full.?name|^name$"),
 )
@@ -109,7 +109,7 @@ TUPU_NEARBY_INPUT = r"""(labelName) => {
 
 def _field_key(label: str) -> str | None:
     clean = re.sub(r"^\s*\*?\s*\d+[.、．]\s*", "", label).strip()
-    if re.search(r"紧急|家属|亲属|父亲|母亲|配偶|推荐人|介绍人|单位|公司|企业|招聘方|英文姓名|联系人姓名|联系人电话", clean):
+    if re.search(r"紧急|家属|亲属|父亲|母亲|配偶|推荐人|介绍人|单位|公司|企业|招聘方|英文姓名|联系人姓名|联系人电话|验证码|密码", clean):
         return None
     for key, pattern in FIELD_PATTERNS:
         if re.search(pattern, clean, re.I):
@@ -328,6 +328,9 @@ def fill_known_fields(page: Any, contact: dict[str, Any]) -> list[str]:
             if value in item.get("options", []):
                 field.select_option(label=value)
                 filled.append(key)
+        elif (key == "birth_month" and kind in {"date", "datetime-local"}
+              and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)):
+            continue
         elif kind not in {"radio", "submit", "button", "reset"}:
             field.fill(value)
             filled.append(key)

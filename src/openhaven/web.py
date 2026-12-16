@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import re
 import tempfile
 import threading
+import time
+from collections.abc import Callable
 from datetime import date
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,8 +26,15 @@ from .document_forms import form_link, form_required, qr_links
 from .job_apply import SiteConfig
 from .lark_jobs import DEFAULT_BASE_URL, Job, LarkJobs
 from .llm import ModelError, OpenAICompatibleClient
+from .prompt_config import RESUME_EXPERIENCE_LIMIT, RESUME_SKILL_LIMIT
 from .role_selection import choose_role, shortlist_role_titles
-from .resume import optimize_resume, read_resume, parse_resume_photo
+from .resume import (RESUME_LAYOUT_VERSION, count_resume_experiences, count_resume_skills, format_saved_resume_sections,
+                     optimize_resume, optimized_resume_filename, parse_resume_photo, project_detail_issues, read_resume,
+                     with_resume_docx)
+from .resume_check import check_resume, check_resume_layout, resume_review_passed
+from .resume_keywords import reviewed_keywords
+from .resume_pdf import render_resume_pdf
+from .resume_repair import repair_resume
 from .storage import ApplicationRecord, open_state_store
 from .wechat_articles import (
     ArticleReadTaskManager, application_page_url, article_url,
@@ -40,6 +50,14 @@ def _target_url(job: Any) -> str | None:
     url = job.application_url
     parsed = urlparse(url or "")
     return url if parsed.scheme == "https" and parsed.hostname else None
+
+
+def _resume_scope(record_id: Any, role: Any) -> tuple[str, str]:
+    if not isinstance(record_id, str) or len(record_id) > 256 or re.search(r"[\r\n\x00]", record_id):
+        raise ValueError("岗位记录 ID 无效")
+    if not isinstance(role, str) or not role.strip() or len(role.strip()) > 150 or re.search(r"[\r\n\x00]", role):
+        raise ValueError("请填写有效的目标岗位")
+    return record_id.strip(), role.strip()
 
 
 class JobWebService:
@@ -58,6 +76,7 @@ class JobWebService:
             self.state, browser_profile, job_loader=self._load_application_job,
             site_loader=self._site_for, flow_parser=self._parse_job_flow,
             role_ranker=self._rank_roles, role_shortlister=self._shortlist_roles,
+            resume_optimizer=self.optimize_resume,
         )
         self._model_lock = threading.Lock()
         self._model_endpoint = os.getenv("OPENHAVEN_LLM_ENDPOINT", "https://heyroute.net/v1/chat/completions")
@@ -425,14 +444,205 @@ class JobWebService:
             raise ValueError("尚未保存基本简历文件")
         return filename, data
 
-    def optimize_resume(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def optimize_resume(self, payload: dict[str, Any], task_id: str = "", *,
+                        playwright: Any | None = None,
+                        on_progress: Callable[[str], None] | None = None) -> dict[str, Any]:
+        record_id, role = _resume_scope(payload.get("record_id", ""), payload.get("role"))
+        jd_text = payload.get("jd_text")
+        saved = self.state.latest_optimized_resume(record_id, role) if task_id else None
+        if task_id and not jd_text:
+            jd_text = (saved or {}).get("jd_text", "")
+            major = payload.get("major_requirement")
+            if not jd_text and isinstance(major, str) and major.strip() not in ("", "不限"):
+                jd_text = f"专业要求：{major.strip()}"
+        if not isinstance(jd_text, str) or not 0 < len(jd_text.strip()) <= 50000:
+            if task_id:
+                raise ValueError(f"未读取到“{role}”的岗位要求，请先在简历优化中保存岗位描述")
+            raise ValueError("请填写不超过 50000 字的岗位描述")
+        profile = self.state.get_candidate_info()
+        source = profile.get("resume_text", "").strip()
+        if not saved and not source:
+            raise ValueError("没有可用的岗位简历，请先在个人信息中上传基本简历")
         llm = self._article_llm()
         if llm is None:
             raise ValueError("请先在设置中配置解析模型")
-        role, jd_text = payload.get("role"), payload.get("jd_text")
-        if not isinstance(role, str) or not isinstance(jd_text, str):
-            raise ValueError("请填写目标岗位和岗位描述")
-        return optimize_resume(self.state.get_candidate_info(), role, jd_text, llm)
+        jd_text = jd_text.strip()
+        progress = on_progress or (lambda _: None)
+        pdf = None
+        if saved:
+            progress(f"已找到“{role}”的简历，正在按当前岗位要求复查")
+            resume = format_saved_resume_sections(saved)
+            fields = ("name", "phone", "email", "political_status", *RESUME_PROFILE_FIELDS)
+            resume.update({key: profile.get(key, "") for key in fields})
+            if resume == saved and saved.get("layout_version") == RESUME_LAYOUT_VERSION:
+                try:
+                    data = base64.b64decode(saved.get("pdf_base64", ""), validate=True)
+                    pdf = data if data.startswith(b"%PDF-") else None
+                except (ValueError, TypeError):
+                    pdf = None
+            else:
+                resume = with_resume_docx(resume)
+            if pdf is None:
+                resume.pop("pdf_base64", None)
+        else:
+            progress(f"未找到“{role}”的简历，正在根据岗位要求生成")
+            resume = optimize_resume(profile, role, jd_text, llm, task_id=task_id)
+        original = resume
+        seen = {tuple(tuple(section["bullets"]) for section in resume["sections"])}
+        required: tuple[str, ...] = ()
+        repair_attempts = 0
+        local_attempts = 0
+        best_review = None
+        retried_review = False
+        stop_reason = ""
+        while True:
+            progress("")
+            if pdf is None:
+                try:
+                    pdf = render_resume_pdf(resume, playwright=playwright)
+                except (RuntimeError, OSError, ValueError):
+                    pdf = None
+            report = check_resume(resume, jd_text, llm, pdf=pdf, task_id=task_id, required=required)
+            if resume_review_passed(report):
+                break
+            failed = {name: check for name, check in report["checks"].items() if check["status"] != "pass"}
+            match = report["checks"].get("match", {})
+            if not required and match.get("status") != "unavailable":
+                required = tuple(dict.fromkeys((*(item["requirement"] for item in match.get("matched", [])),
+                                                *match.get("gaps", []))))
+            if not (resume.get("phone") or resume.get("email")):
+                stop_reason = "请先在个人信息中补充电话或邮箱"
+                break
+            unavailable = {name for name, check in failed.items() if check["status"] == "unavailable"}
+            if unavailable and not retried_review:
+                retried_review = True
+                if unavailable.intersection({"pagination", "format", "fullness"}):
+                    pdf = None
+                continue
+            if not source:
+                stop_reason = "现有简历尚有检查项未通过，请上传基本简历作为返修依据"
+                break
+            if unavailable.intersection({"pagination", "format", "fullness"}) or unavailable == failed.keys():
+                stop_reason = "有检查项未能完成，请稍后重新生成简历"
+                break
+            failed = {name: check for name, check in failed.items() if name not in unavailable}
+            review_score = (len(failed), sum(len(check.get("issues", [])) + len(check.get("gaps", []))
+                                             for check in failed.values()))
+            if not task_id or best_review is None or review_score < best_review:
+                local_attempts = 0
+                best_review = review_score
+            repair_feedback = ""
+            while True:
+                rebuilding = local_attempts == 3
+                if rebuilding and not task_id:
+                    gaps = match.get("gaps", [])
+                    stop_reason = "连续返修未得到新的可核验修改，请核对剩余问题"
+                    if gaps:
+                        stop_reason += "。仍缺少这些岗位要求的证据：" + "、".join(gaps[:3])
+                    issues = failed.get("format", {}).get("issues", []) + failed.get("fullness", {}).get("issues", [])
+                    if issues:
+                        stop_reason += "。" + "、".join(issues[:3])
+                    break
+                local_attempts = 0 if rebuilding else local_attempts + 1
+                repair_attempts += 1
+                try:
+                    if rebuilding:
+                        progress(f"第 {repair_attempts} 轮返修，正在重新筛选岗位证据并重写简历")
+                        revised = optimize_resume(profile, role, jd_text, llm, task_id=task_id, rebuild_context={
+                            "未通过检查": failed, "复查要求": required, "已核对的岗位证据": match.get("matched", []),
+                            "当前栏目": {section["title"]: section["bullets"] for section in resume["sections"]},
+                            "上一轮反馈": repair_feedback,
+                        })
+                    else:
+                        progress(f"正在第 {repair_attempts} 轮返修并复查简历")
+                        revised = repair_resume(resume, source, jd_text, failed, llm, task_id=task_id,
+                                                feedback=repair_feedback)
+                except ModelError:
+                    repair_feedback = "上一轮未返回有效的修改清单，请重新返回符合格式的修改。"
+                else:
+                    key = tuple(tuple(section["bullets"]) for section in revised["sections"]) if revised else None
+                    if revised is not None and key not in seen:
+                        seen.add(key)
+                        revised.pop("pdf_base64", None)
+                        resume, pdf = revised, None
+                        retried_review = False
+                        break
+                    repair_feedback = ("上一轮改动重复、无效或缺少可核验的原文。请逐项重读依据，"
+                                       "尝试修正其他可修项目，或改用原文中更贴合岗位的职责和成果。")
+                if local_attempts == 2:
+                    repair_feedback += "优先给出一项能确定有效的修改，剩余问题可在下轮继续处理。"
+                if rebuilding:
+                    repair_feedback += "整版重写也未解决问题，请从当前版逐项补证或调整排版。"
+                    progress("本轮重写仍需改进，稍后继续自动返修")
+                    for _ in range(10):
+                        time.sleep(1)
+                        progress("")
+            if stop_reason:
+                break
+
+        progress("")
+        keywords = reviewed_keywords(report, legacy=resume_review_passed(report))
+        if keywords != resume.get("matched_keywords", []) and pdf is None:
+            resume = {**resume, "matched_keywords": keywords}
+        elif keywords != resume.get("matched_keywords", []):
+            selections = (keywords, keywords[:min(3, len(keywords) - 1)]) if len(keywords) > 1 else (keywords,)
+            for selection in selections:
+                highlighted = {**resume, "matched_keywords": selection}
+                try:
+                    highlighted_pdf = render_resume_pdf(highlighted, playwright=playwright)
+                except (RuntimeError, OSError, ValueError):
+                    break
+                layout = dict(zip(("pagination", "format", "fullness"), check_resume_layout(highlighted, highlighted_pdf)))
+                if all(check["status"] == report["checks"][name]["status"] for name, check in layout.items()):
+                    resume, pdf = highlighted, highlighted_pdf
+                    report = {**report, "checks": {**report["checks"], **layout}}
+                    break
+
+        if resume is not original:
+            resume = with_resume_docx(resume)
+        resume.setdefault("matched_keywords", [])
+        resume["jd_text"] = jd_text
+        if pdf:
+            resume["pdf_base64"] = base64.b64encode(pdf).decode("ascii")
+        resume["quality_check"] = {**report, "repair_attempts": repair_attempts, "stop_reason": stop_reason}
+        progress("")
+        if resume != saved:
+            self.state.save_optimized_resume(record_id, resume)
+        return resume
+
+    def latest_optimized_resume(self, record_id: str, role: str) -> dict[str, Any]:
+        record_id, role = _resume_scope(record_id, role)
+        resume = self.state.latest_optimized_resume(record_id, role)
+        if not resume:
+            return {"resume": None}
+        formatted = format_saved_resume_sections(resume)
+        issues = project_detail_issues(formatted["sections"])
+        count = count_resume_experiences(resume)
+        skills_trimmed = count_resume_skills(resume) > RESUME_SKILL_LIMIT
+        legacy_keywords = reviewed_keywords(resume.get("quality_check", {}), legacy=True) if "matched_keywords" not in resume else []
+        if issues:
+            formatted = format_saved_resume_sections(resume, omit_incomplete_projects=True)
+        if legacy_keywords:
+            formatted["matched_keywords"] = legacy_keywords
+        if (issues or count > RESUME_EXPERIENCE_LIMIT or skills_trimmed or legacy_keywords
+                or resume.get("layout_version") != RESUME_LAYOUT_VERSION):
+            formatted = with_resume_docx(formatted)
+            formatted.pop("pdf_base64", None)
+            formatted.pop("quality_check", None)
+        if issues:
+            formatted["quality_check"] = {"status": "warning", "checks": {
+                "format": {"status": "warning", "message": "已略过缺少必填内容的项目", "issues": issues},
+            }}
+        formatted["filename"] = optimized_resume_filename(formatted)
+        return {"resume": formatted}
+
+    def optimized_resume_pdf(self, record_id: str, role: str) -> tuple[str, bytes] | None:
+        resume = self.latest_optimized_resume(record_id, role)["resume"]
+        if resume is None:
+            return None
+        encoded = resume.get("pdf_base64")
+        pdf = base64.b64decode(encoded, validate=True) if encoded else render_resume_pdf(resume)
+        return optimized_resume_filename(resume, ".pdf"), pdf
 
     def save_career_plan(self, filename: str, data: bytes) -> dict[str, Any]:
         plan = read_career_plan(filename, data)
@@ -497,41 +707,56 @@ def make_handler(service: JobWebService) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_attachment(self, filename: str, data: bytes, content_type: str) -> None:
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             task_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})", parsed.path)
             document_match = re.fullmatch(r"/api/applications/([0-9a-f]{32})/documents/([0-9a-f]{32})", parsed.path)
             article_match = re.fullmatch(r"/api/articles/([0-9a-f]{32})", parsed.path)
-            if parsed.path not in {"/api/jobs", "/api/model-settings", "/api/candidate-info", "/api/candidate-info/resume", "/api/applications/active", "/api/applications/latest"} and not task_match and not article_match and not document_match:
+            known_paths = {"/api/jobs", "/api/model-settings", "/api/candidate-info", "/api/candidate-info/resume",
+                           "/api/applications/active", "/api/applications/latest", "/api/resumes/optimized",
+                           "/api/resumes/optimized.pdf"}
+            if parsed.path not in known_paths and not task_match and not article_match and not document_match:
                 self._send(HTTPStatus.NOT_FOUND, {"error": "not_found"})
                 return
             try:
                 if parsed.path == "/api/candidate-info/resume":
                     filename, data = service.base_resume_file()
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename))
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(data)
+                    self._send_attachment(filename, data, "application/octet-stream")
+                    return
+                if parsed.path == "/api/resumes/optimized.pdf":
+                    query = parse_qs(parsed.query)
+                    pdf = service.optimized_resume_pdf(
+                        query.get("record_id", [""])[0], query.get("role", [""])[0])
+                    if pdf is None:
+                        self._send(HTTPStatus.NOT_FOUND, {"error": "该岗位尚未保存优化简历"})
+                    else:
+                        filename, data = pdf
+                        self._send_attachment(filename, data, "application/pdf")
                     return
                 if document_match:
                     path, filename = service.application_document(*document_match.groups())
-                    data = path.read_bytes()
-                    self.send_response(HTTPStatus.OK)
-                    self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document" if path.suffix == ".docx" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                    self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename))
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("Cache-Control", "no-store")
-                    self.end_headers()
-                    self.wfile.write(data)
+                    content_type = ("application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                                    if path.suffix == ".docx"
+                                    else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+                    self._send_attachment(filename, path.read_bytes(), content_type)
                     return
                 if task_match:
                     result = service.get_task(task_match.group(1))
                 elif parsed.path == "/api/applications/latest":
                     query = parse_qs(parsed.query)
                     result = service.latest_application_task(query.get("record_id", [""])[0])
+                elif parsed.path == "/api/resumes/optimized":
+                    query = parse_qs(parsed.query)
+                    result = service.latest_optimized_resume(query.get("record_id", [""])[0], query.get("role", [""])[0])
                 elif parsed.path == "/api/applications/active":
                     result = service.list_active_tasks()
                 elif article_match:
