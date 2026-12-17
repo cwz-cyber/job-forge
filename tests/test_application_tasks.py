@@ -9,13 +9,213 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from openhaven.application_tasks import ApplicationTaskManager, run_application  # noqa: E402
+from openhaven.application_tasks import ApplicationTask, ApplicationTaskManager, run_application  # noqa: E402
 from openhaven.lark_jobs import Job  # noqa: E402
 from openhaven.role_selection import NoSuitableRole  # noqa: E402
 from openhaven.storage import ApplicationRecord, JsonStateStore  # noqa: E402
 
 
 class ApplicationTaskTests(unittest.TestCase):
+    def test_other_instance_cannot_resume_live_submission(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            job = Job("rec", "公司", "工程师", "https://jobs.example/apply", None, "", "", (), ())
+            record = ApplicationRecord.submission(job, job.roles, job.roles)
+            started, release = threading.Event(), threading.Event()
+            calls = []
+
+            def runner(task, contact, site, state, profile):
+                state.begin_submission(record)
+                calls.append(task.task_id)
+                started.set()
+                release.wait(5)
+                state.upsert_application(record)
+                return {"status": "submitted"}
+
+            first, second = [ApplicationTaskManager(JsonStateStore(path), directory, runner=runner) for _ in range(2)]
+            tid = first.start(job, job.roles, {}, None)["task_id"]
+            try:
+                self.assertTrue(started.wait(3))
+                self.assertEqual(second.get(tid)["status"], "running")
+                with self.assertRaisesRegex(ValueError, "其他实例"):
+                    second.resume(tid)
+                with self.assertRaisesRegex(ValueError, "其他实例"):
+                    second.cancel(tid)
+                self.assertEqual(second.state.application_status(job.record_id, job.roles), "提交中")
+                self.assertEqual(calls, [tid])
+            finally:
+                release.set()
+                for _ in range(300):
+                    if first.get(tid)["status"] == "submitted":
+                        break
+                    time.sleep(0.01)
+            self.assertEqual(second.get(tid)["status"], "submitted")
+
+    def test_failed_recovery_keeps_confirmation_and_submission_for_retry(self) -> None:
+        for failure in ("save", "start"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                job = Job("rec", "公司", "工程师", "https://jobs.example/apply", None, "", "", (), ())
+                state = JsonStateStore(Path(directory) / "state.json")
+                record = ApplicationRecord.submission(job, job.roles, job.roles)
+                state.begin_submission(record)
+                tid = "b" * 32
+                state.save_task({"task_id": tid, "record_id": job.record_id, "job": job.to_dict(),
+                                 "role": job.roles, "status": "running", "current_step": "submit"})
+
+                def run(*_):
+                    state.begin_submission(record)
+                    state.upsert_application(record)
+                    return {"status": "submitted"}
+
+                runner = Mock(side_effect=run)
+                manager = ApplicationTaskManager(state, directory, runner=runner)
+                with patch.object(state, "save_task", wraps=state.save_task) as save:
+                    before = manager.get(tid)
+                    token = before["recovery_id"]
+                    saved = state.load_task(tid)
+                    if failure == "save":
+                        save.side_effect = OSError("模拟写入失败")
+                        with self.assertRaises(OSError):
+                            manager.resume(tid, token)
+                        save.side_effect = None
+                    else:
+                        with patch.object(threading.Thread, "start", side_effect=RuntimeError("模拟启动失败")):
+                            with self.assertRaises(RuntimeError):
+                                manager.resume(tid, token)
+                    self.assertEqual(manager.get(tid), before)
+                    self.assertEqual(state.load_task(tid), saved)
+                    self.assertEqual(state.application_status(job.record_id, job.roles), "提交中")
+                    with self.assertRaises(ValueError):
+                        manager.resume(tid)
+                    runner.assert_not_called()
+                    manager.resume(tid, token)
+                    for _ in range(300):
+                        if manager.get(tid)["status"] == "submitted":
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(manager.get(tid)["status"], "submitted")
+                    runner.assert_called_once()
+
+    def test_stale_recovery_cannot_unlock_later_attempt(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            job = Job("rec", "公司", "工程师", "https://jobs.example/apply", None, "", "", (), ())
+            record = ApplicationRecord.submission(job, job.roles, job.roles)
+            state = JsonStateStore(path)
+            state.begin_submission(record)
+            tid = "b" * 32
+            state.save_task({"task_id": tid, "record_id": job.record_id, "job": job.to_dict(),
+                             "role": job.roles, "status": "running", "current_step": "submit"})
+
+            def runner(task, *_):
+                state.begin_submission(record)
+                return {"status": "unverified"}
+
+            first, second = [ApplicationTaskManager(JsonStateStore(path), directory, runner=runner) for _ in range(2)]
+            for manager in (first, second):
+                self.assertEqual(manager.get(tid)["current_step"], "recovery_check")
+            recovery_id = first.get(tid)["recovery_id"]
+            first.resume(tid, recovery_id)
+            for _ in range(300):
+                if first.get(tid)["current_step"] == "recovery_check":
+                    break
+                time.sleep(0.01)
+            with self.assertRaisesRegex(ValueError, "状态已变化"):
+                second.resume(tid, recovery_id)
+            self.assertEqual(state.application_status(job.record_id, job.roles), "提交中")
+
+    def test_cached_recovery_cannot_cancel_other_instance_while_running(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            job = Job("rec", "公司", "工程师", "https://jobs.example/apply", None, "", "", (), ())
+            tid = "d" * 32
+            state.save_task({"task_id": tid, "record_id": job.record_id, "job": job.to_dict(),
+                             "role": job.roles, "status": "running", "current_step": "open_site"})
+            started, release = threading.Event(), threading.Event()
+
+            def runner(task, *_):
+                started.set()
+                release.wait(5)
+                task.check_cancelled()
+                return {"status": "unverified"}
+
+            owner, other = [ApplicationTaskManager(JsonStateStore(state.path), directory, runner=runner)
+                            for _ in range(2)]
+            token = owner.get(tid)["recovery_id"]
+            self.assertEqual(other.get(tid)["recovery_id"], token)
+            owner.resume(tid, token)
+            try:
+                self.assertTrue(started.wait(3))
+                with self.assertRaisesRegex(ValueError, "其他实例"):
+                    other.cancel(tid, token)
+                self.assertEqual(state.load_task(tid)["status"], "running")
+                self.assertEqual(other.get(tid)["status"], "running")
+            finally:
+                release.set()
+                for _ in range(300):
+                    if owner.get(tid)["status"] == "unverified":
+                        break
+                    time.sleep(0.01)
+            self.assertEqual(other.get(tid)["status"], "unverified")
+
+    def test_unconfirmed_submission_requires_confirmation_before_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            job = Job("rec", "公司", "软件类", "https://jobs.example/apply", None, "", "", (), ())
+            record = ApplicationRecord.submission(job, "工程师", job.roles)
+            attempts = []
+
+            def run(task, *_):
+                task.set_opened_role(record.role)
+                attempts.append(state.application_status(job.record_id, record.role))
+                state.begin_submission(record)
+                if len(attempts) == 1:
+                    raise OSError("写入结果失败")
+                state.upsert_application(record)
+                return {"status": "submitted"}
+
+            manager = ApplicationTaskManager(state, Path(directory) / "browser", runner=run)
+            task_id = manager.start(job, job.roles, {}, None)["task_id"]
+            for _ in range(300):
+                if manager.get(task_id)["current_step"] == "recovery_check":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(task_id)["status"], "waiting_user")
+            self.assertEqual(state.application_status(job.record_id, record.role), "提交中")
+            manager.resume(task_id, manager.get(task_id)["recovery_id"])
+            for _ in range(300):
+                if manager.get(task_id)["status"] == "submitted":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(attempts, ["", "待投递"])
+            self.assertEqual(state.application_status(job.record_id, record.role), "已投递")
+
+    def test_login_wait_and_confirmation_use_specific_labels(self):
+        job = Job("rec", "公司", "工程师", "https://jobs.example/login", None, "", "", (), ())
+        task = ApplicationTask("test", job, job.roles)
+        with patch.object(task._resume, "wait", side_effect=task.resume):
+            task.pause("请登录", step="login")
+            task.pause("请填写必填项")
+        self.assertEqual(task.events[0]["title"], "等待登录招聘网站")
+        self.assertEqual(task.events[1]["content"], "我已登录，继续自动投递")
+        self.assertEqual(task.events[3]["title"], "等待用户操作")
+        self.assertEqual(task.events[4]["content"], "我已完成，继续自动投递")
+
+    def test_cancel_while_monitoring_stops_the_probe(self):
+        from openhaven.application_tasks import TaskCancelled
+        job = Job("rec", "公司", "工程师", "https://jobs.example/form", None, "", "", (), ())
+        task = ApplicationTask("test", job, job.roles)
+        ready = Mock()
+
+        def cancel(seconds):
+            task.cancel()
+            return True
+
+        with patch.object(task._resume, "wait", side_effect=cancel), self.assertRaises(TaskCancelled):
+            task.pause("请打开岗位列表", step="job_list", resume_when=ready)
+        ready.assert_not_called()
+        self.assertEqual(task.snapshot()["status"], "cancelled")
+
     def test_wechat_login_resumes_when_browser_reports_login_success(self) -> None:
         detected = threading.Event()
         waiting = threading.Event()
@@ -38,9 +238,15 @@ class ApplicationTaskTests(unittest.TestCase):
             task_id = manager.start(job, job.roles, {}, None)["task_id"]
             self.assertTrue(waiting.wait(3))
             self.assertEqual(manager.get(task_id)["current_step"], "wechat_login")
+            self.assertEqual(manager.get(task_id)["events"][-1]["title"], "等待微信扫码登录")
             self.assertFalse(finished.is_set())
             detected.set()
             self.assertTrue(finished.wait(3))
+            for _ in range(100):
+                if manager.get(task_id)["current_step"] == "finished":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(manager.get(task_id)["status"], "unverified")
             self.assertIn("已检测到登录成功，正在继续投递", [event["content"] for event in manager.get(task_id)["events"]])
 
     def test_unsuitable_finishes_task_and_preserves_reason_after_restart(self) -> None:
@@ -146,7 +352,7 @@ class ApplicationTaskTests(unittest.TestCase):
             )
             self.assertEqual(manager.get("a" * 32)["current_step"], "recovery_check")
             self.assertEqual(manager.get("a" * 32)["target_role"], "软件研发工程师")
-            manager.resume("a" * 32)
+            manager.resume("a" * 32, manager.get("a" * 32)["recovery_id"])
             for _ in range(100):
                 if manager.get("a" * 32)["status"] == "unverified":
                     break
@@ -291,10 +497,12 @@ class ApplicationTaskTests(unittest.TestCase):
             state.save_task({
                 "task_id": "a" * 32, "record_id": "rec123", "company": "示例公司",
                 "role": "工程师", "status": "waiting_user",
-                "current_step": "recovery_check", "message": "待核对",
+                "current_step": "recovery_check", "message": "待核对", "recovery_id": "review1",
             })
             manager = ApplicationTaskManager(state, Path(directory) / "browser")
-            manager.confirm_submitted("rec123", "工程师")
+            record = Mock()
+            manager.confirm_submitted("rec123", "工程师", "a" * 32, "review1", record)
+            record.assert_called_once_with("工程师")
             saved = state.load_task("a" * 32)
             self.assertEqual(saved["status"], "submitted")
             self.assertEqual(saved["events"][-1]["kind"], "user_action")
@@ -444,7 +652,7 @@ class ApplicationTaskTests(unittest.TestCase):
             self.assertEqual(result["current_step"], "recovery_check")
             self.assertFalse(completed.is_set())
             self.assertEqual(manager.start(job, "工程师", {}, None)["task_id"], "a" * 32)
-            manager.resume("a" * 32)
+            manager.resume("a" * 32, manager.get("a" * 32)["recovery_id"])
             self.assertTrue(completed.wait(2))
             for _ in range(100):
                 if manager.get("a" * 32)["status"] == "unverified":
@@ -477,7 +685,7 @@ class ApplicationTaskTests(unittest.TestCase):
             active = manager.list_active()
             self.assertEqual([item["task_id"] for item in active], ["b" * 32])
             self.assertNotIn("contact_token", active[0])
-            manager.resume("b" * 32)
+            manager.resume("b" * 32, manager.get("b" * 32)["recovery_id"])
             for _ in range(100):
                 if manager.get("b" * 32)["status"] == "unverified":
                     break
@@ -491,11 +699,11 @@ class ApplicationTaskTests(unittest.TestCase):
                       None, "", "", (), ())
             state.save_task({
                 "task_id": "c" * 32, "record_id": job.record_id, "company": job.company,
-                "role": "工程师", "status": "running", "current_step": "open_site",
+                "role": "工程师", "opened_role": "研发工程师", "status": "running", "current_step": "open_site",
                 "message": "正在投递", "job": job.to_dict(),
             })
             state.upsert_application(ApplicationRecord(
-                application_id="rec123:工程师", company=job.company, role="工程师",
+                application_id="rec123:研发工程师", company=job.company, role="研发工程师",
                 jd_link=None, applied_at="2026-12-10", match_score=None,
                 role_type="", status="已投递",
             ))

@@ -237,6 +237,19 @@ def attach_reviewed_resume(page: Any, field: Any, resume: dict[str, Any], role: 
             if (uploaded_items.count() == 1
                     and _attachment_identity(uploaded_items, payload["name"], expected) == attachment_id):
                 return
+        elif scope.startswith("http://") and field.count() == 1 and field.is_enabled():
+            # HTTP 页面通常没有 Web Crypto，在本地核对浏览器选中的文件。
+            encoded = field.evaluate("""async (input, name) => {
+                if (input.files?.length !== 1 || input.files[0].name !== name) return null;
+                return new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(reader.result.split(',')[1]);
+                    reader.onerror = reject;
+                    reader.readAsDataURL(input.files[0]);
+                });
+            }""", payload["name"])
+            if encoded and hashlib.sha256(base64.b64decode(encoded, validate=True)).hexdigest() == expected:
+                return
         elif field.count() == 1 and field.is_enabled() and field.evaluate("""async (input, name) => {
             if (input.files?.length !== 1 || input.files[0].name !== name) return null;
             const digest = await crypto.subtle.digest('SHA-256', await input.files[0].arrayBuffer());

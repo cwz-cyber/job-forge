@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import tempfile
 import threading
 import uuid
 from collections import Counter
-from dataclasses import asdict, dataclass
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +20,7 @@ from .profile_crypto import ProfileCipher
 
 VALID_APPLICATION_STATUSES = {
     "待投递",
+    "提交中",
     "不合适",
     "已投递",
     "初面",
@@ -43,6 +46,12 @@ class ApplicationRecord:
     role_type: str
     status: str
     notes: str | None = None
+    requested_role: str = ""
+
+    @classmethod
+    def submission(cls, job: Any, role: str, requested: str) -> "ApplicationRecord":
+        return cls(f"{job.record_id}:{role}", job.company, role, job.announcement_url,
+                   date.today().isoformat(), None, "", "已投递", requested_role=requested)
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "ApplicationRecord":
@@ -64,6 +73,7 @@ class ApplicationRecord:
             role_type=str(value["role_type"]),
             status=status,
             notes=value.get("notes"),
+            requested_role=value.get("requested_role", ""),
         )
 
 
@@ -104,12 +114,10 @@ class JsonStateStore:
 
     def save_candidate_info(self, value: dict[str, Any]) -> dict[str, str]:
         info = normalize_candidate_info(value)
-        with self._lock:
-            data = self._read()
+        with self._edit_state() as data:
             data.setdefault("candidate_info_by_user", {})[self.user_id] = self._profile_cipher().encrypt(info)
             data.pop("candidate_info", None)
             data.pop("candidate_info_encrypted", None)
-            self._write(data)
         return info
 
     def _resume_file_path(self) -> Path:
@@ -143,11 +151,9 @@ class JsonStateStore:
 
     def save_optimized_resume(self, record_id: str, resume: dict[str, Any]) -> None:
         token = self._encrypt_optimized_resume(resume).decode("ascii")
-        with self._lock:
-            data = self._read()
+        with self._edit_state() as data:
             records = data.setdefault("optimized_resumes", {}).setdefault(self.user_id, {})
             records.setdefault(record_id, {}).setdefault(resume["role"], []).append(token)
-            self._write(data)
 
     def latest_optimized_resume(self, record_id: str, role: str) -> dict[str, Any] | None:
         records = self._read().get("optimized_resumes", {}).get(self.user_id, {})
@@ -162,22 +168,97 @@ class JsonStateStore:
 
     def confirm_context(self, application_id: str, context: dict[str, Any]) -> None:
         """Persist context only after an explicit human approval action."""
-        with self._lock:
-            data = self._read()
+        with self._edit_state() as data:
             data.setdefault("confirmed_context", {})[application_id] = context
+
+    def try_application_lock(self, record_id: str):
+        """持有到任务退出，进程异常退出时由操作系统释放。"""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        key = hashlib.sha256(record_id.encode()).hexdigest()[:32]
+        handle = self.path.with_name(f"{self.path.name}.apply-{key}.lock").open("a+b")
+        try:
+            if os.name == "posix":
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:
+            handle.close()
+            if isinstance(exc, (BlockingIOError, PermissionError)):
+                return None
+            raise
+        return handle
+
+    @contextmanager
+    def _edit_state(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, self.path.with_name(self.path.name + ".lock").open("a+b") as lock:
+            if os.name == "posix":
+                import fcntl
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            data = self._read()
+            yield data
             self._write(data)
 
+    @staticmethod
+    def _align_applications(data: dict[str, Any], record_id: str) -> dict[str, Any]:
+        records = data.setdefault("applications", {})
+        # 先计算整条映射，再一次性移动，避免 A→B→C 或互换时覆盖记录。
+        moves = {key: f"{record_id}:{item['role']}" for key, item in records.items()
+                 if key.startswith(record_id + ":") and item["status"] == "已投递"
+                 and key != f"{record_id}:{item['role']}"}
+        if (len(set(moves.values())) != len(moves)
+                or any(target in records and target not in moves for target in moves.values())):
+            raise ValueError("同一岗位存在多条投递记录，已停止提交，请核对台账")
+        moved = {target: {**records[key], "application_id": target,
+                          "requested_role": records[key].get("requested_role") or key.partition(":")[2]}
+                 for key, target in moves.items()}
+        for key in moves:
+            del records[key]
+        records.update(moved)
+        return records
+
+    def application_status(self, record_id: str, role: str) -> str:
+        records = self._read().get("applications", {})
+        if any(key.startswith(record_id + ":") and item["status"] == "已投递"
+               and key != f"{record_id}:{item['role']}" for key, item in records.items()):
+            with self._edit_state() as data:
+                records = self._align_applications(data, record_id)
+        return records.get(f"{record_id}:{role}", {}).get("status", "")
+
+    def begin_submission(self, record: ApplicationRecord) -> None:
+        with self._edit_state() as data:
+            records = self._align_applications(data, record.application_id.partition(":")[0])
+            previous = records.get(record.application_id)
+            if previous and previous["status"] not in {"待投递", "不合适"}:
+                raise ValueError("该岗位已提交或正在核实投递结果，已阻止重复提交")
+            records[record.application_id] = asdict(replace(record, status="提交中"))
+
+    def clear_pending_submission(self, record_id: str, role: str) -> None:
+        with self._edit_state() as data:
+            self._clear_pending(data, record_id, role)
+
+    @staticmethod
+    def _clear_pending(data: dict[str, Any], record_id: str, role: str) -> None:
+        item = data.get("applications", {}).get(f"{record_id}:{role}")
+        if item and item["status"] == "提交中":
+            item["status"] = "待投递"
+
     def upsert_application(self, record: ApplicationRecord) -> None:
-        with self._lock:
-            data = self._read()
-            data.setdefault("applications", {})[record.application_id] = asdict(record)
-            self._write(data)
+        with self._edit_state() as data:
+            records = data.setdefault("applications", {})
+            if record.requested_role:
+                records = self._align_applications(data, record.application_id.partition(":")[0])
+            records[record.application_id] = asdict(record)
 
     def mark_application_unsuitable(self, record_id: str, company: str, role: str,
                                     jd_link: str | None, reason: str) -> None:
         application_id = f"{record_id}:{role}"
-        with self._lock:
-            data = self._read()
+        with self._edit_state() as data:
             records = data.setdefault("applications", {})
             previous = records.get(application_id)
             if previous and previous["status"] not in {"待投递", "不合适"}:
@@ -186,19 +267,18 @@ class JsonStateStore:
                 application_id, company, role, jd_link, date.today().isoformat(),
                 None, "", "不合适", reason,
             ))
-            self._write(data)
 
     def list_applications(self) -> list[ApplicationRecord]:
         values = self._read().get("applications", {}).values()
         return [ApplicationRecord.from_dict(item) for item in values]
 
-    def save_task(self, task: dict[str, str]) -> None:
+    def save_task(self, task: dict[str, Any], *, retry_role: str = "") -> None:
         if task["status"] not in TASK_STATUSES:
             raise ValueError("unsupported task status")
-        with self._lock:
-            data = self._read()
+        with self._edit_state() as data:
+            if retry_role:
+                self._clear_pending(data, task["record_id"], retry_role)
             data.setdefault("tasks", {})[task["task_id"]] = task.copy()
-            self._write(data)
 
     def load_task(self, task_id: str) -> dict[str, str] | None:
         task = self._read().get("tasks", {}).get(task_id)
@@ -222,18 +302,15 @@ class JsonStateStore:
 
     def save_application_flow(self, record_id: str, application_url: str, source_url: str,
                               source_type: str, flow: dict[str, Any], context: dict[str, Any]) -> None:
-        with self._lock:
-            data = self._read()
+        with self._edit_state() as data:
             saved = data.setdefault("application_flows", {}).setdefault(record_id, {}).setdefault(
                 application_url, {"target_roles": {}})
             saved.update(flow_source_url=source_url, flow_source_type=source_type,
                          application_flow=flow, flow_context=context)
-            self._write(data)
 
     def add_flow_target_role(self, record_id: str, application_url: str,
                              requested_role: str, target_role: str, description: str = "") -> None:
-        with self._lock:
-            data = self._read()
+        with self._edit_state() as data:
             saved = data.setdefault("application_flows", {}).setdefault(record_id, {}).setdefault(
                 application_url, {"target_roles": {}})
             roles = saved.setdefault("target_roles", {}).setdefault(requested_role, [])
@@ -242,7 +319,6 @@ class JsonStateStore:
             roles.append(target_role)
             if description:
                 saved.setdefault("target_role_descriptions", {}).setdefault(requested_role, {})[target_role] = description
-            self._write(data)
 
     def list_active_tasks(self) -> list[dict[str, Any]]:
         return [dict(task) for task in self._read().get("tasks", {}).values()
@@ -255,10 +331,8 @@ class JsonStateStore:
         return self._profile_cipher(False).decrypt_fields(token)
 
     def save_article_task(self, task: dict[str, Any]) -> None:
-        with self._lock:
-            data = self._read()
+        with self._edit_state() as data:
             data.setdefault("article_tasks", {})[task["task_id"]] = task.copy()
-            self._write(data)
 
     def load_article_task(self, task_id: str) -> dict[str, Any] | None:
         task = self._read().get("article_tasks", {}).get(task_id)
@@ -328,6 +402,7 @@ class PostgresStateStore(JsonStateStore):
         self._psycopg = psycopg
         self._lock = threading.RLock()
         self.database_url = database_url
+        self.direct_url = direct_url
         self._profile_key_path = Path(key_path)
         self._cipher: ProfileCipher | None = None
         self._user_id = local_user_id(self._profile_key_path.parent)
@@ -510,21 +585,37 @@ class PostgresStateStore(JsonStateStore):
                 row = cursor.fetchone()
         return row[0] if row else {"version": 1, "confirmed_context": {}, "applications": {}}
 
-    def _write(self, value: dict[str, Any]) -> None:
+    def try_application_lock(self, record_id: str):
+        # 会话锁必须使用独立直连，避免事务连接池在任务结束前归还连接。
+        connection = self._psycopg.connect(self.direct_url, autocommit=True)
+        try:
+            row = connection.execute("SELECT pg_try_advisory_lock(hashtextextended(%s, 0))",
+                                     ("openhaven:apply:" + record_id,)).fetchone()
+            if row[0]:
+                return connection
+        except Exception:
+            connection.close()
+            raise
+        connection.close()
+        return None
+
+    @contextmanager
+    def _edit_state(self):
         from psycopg.types.json import Jsonb
 
         with self._psycopg.connect(self.database_url) as connection:
             with connection.cursor() as cursor:
-                cursor.execute(
-                    "INSERT INTO openhaven_state (id, data) VALUES (1, %s) "
-                    "ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data",
-                    (Jsonb(value),),
-                )
+                cursor.execute("INSERT INTO openhaven_state (id, data) VALUES (1, %s) ON CONFLICT DO NOTHING",
+                               (Jsonb({"version": 1, "applications": {}, "confirmed_context": {}}),))
+                cursor.execute("SELECT data FROM openhaven_state WHERE id = 1 FOR UPDATE")
+                data = cursor.fetchone()[0]
+                yield data
+                cursor.execute("UPDATE openhaven_state SET data = %s WHERE id = 1", (Jsonb(data),))
 
-    def save_task(self, task: dict[str, str]) -> None:
+    def save_task(self, task: dict[str, Any], *, retry_role: str = "") -> None:
         if task["status"] not in TASK_STATUSES:
             raise ValueError("unsupported task status")
-        self._save_async_task("application", task)
+        self._save_async_task("application", task, retry_role=retry_role)
 
     def load_task(self, task_id: str) -> dict[str, str] | None:
         return self._load_async_task("application", task_id)
@@ -621,12 +712,19 @@ class PostgresStateStore(JsonStateStore):
     def load_article_task(self, task_id: str) -> dict[str, Any] | None:
         return self._load_async_task("article_read", task_id)
 
-    def _save_async_task(self, task_type: str, task: dict[str, Any]) -> None:
+    def _save_async_task(self, task_type: str, task: dict[str, Any], *, retry_role: str = "") -> None:
         from psycopg.types.json import Jsonb
 
         finished = task["status"] not in ACTIVE_TASK_STATUSES
         with self._psycopg.connect(self.database_url) as connection:
             with connection.cursor() as cursor:
+                if retry_role:
+                    path = ["applications", f"{task['record_id']}:{retry_role}", "status"]
+                    cursor.execute(
+                        "UPDATE openhaven_state SET data = jsonb_set(data, %s::text[], %s) "
+                        "WHERE id = 1 AND data #>> %s::text[] = '提交中'",
+                        (path, Jsonb("待投递"), path),
+                    )
                 cursor.execute(
                     "INSERT INTO async_tasks (task_id, task_type, status, data, finished_at) "
                     "VALUES (%s, %s, %s, %s, CASE WHEN %s THEN now() ELSE NULL END) "

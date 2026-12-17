@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
 
+from .lark_jobs import same_http_origin
 from .llm import LLMClient, ModelError
 from .prompt_config import ROLE_SHORTLIST_LIMIT
 from .prompts import build_role_selection_prompt
@@ -25,7 +27,7 @@ class NoSuitableRole(ValueError):
     pass
 
 
-class RoleMatchUncertain(ValueError):
+class UnsafeRoleDetail(ValueError):
     pass
 
 
@@ -78,6 +80,16 @@ def match_role(candidates: list[dict[str, Any]], requested: str, saved: Sequence
     def normalize(title: str) -> str:
         return re.sub(r"[^\w]|_", "", title).casefold()
 
+    if candidates and rank is not None:
+        rows = [{"title": item["title"], "context": item.get("context") or item["title"]} for item in candidates]
+        choice = rank(rows)
+        index = choice.get("index")
+        if type(index) is not int or not 0 <= index < len(candidates):
+            raise ModelError("岗位匹配结果超出候选列表")
+        if rows.count(rows[index]) > 1:
+            return None
+        return candidates[index], choice.get("reason", "")
+
     target = normalize(requested)
     for title in (requested, *reversed(saved)):
         key = normalize(title)
@@ -91,19 +103,7 @@ def match_role(candidates: list[dict[str, Any]], requested: str, saved: Sequence
         matches = [item for item in candidates if target in normalize(item["title"])]
         if len(matches) == 1:
             return matches[0], "岗位名称匹配"
-        if matches:
-            candidates = matches
-    if not candidates or rank is None:
-        return None
-    choice = rank([{"title": item["title"], "context": item["context"]} for item in candidates])
-    index = choice.get("index")
-    if type(index) is not int or not 0 <= index < len(candidates):
-        raise ModelError("岗位匹配结果超出候选列表")
-    selected = candidates[index]
-    if sum(item["title"] == selected["title"] and item["context"] == selected["context"]
-           for item in candidates) > 1:
-        return None
-    return selected, choice.get("reason", "")
+    return None
 
 
 def role_options(options: Any) -> list[dict[str, Any]]:
@@ -197,7 +197,7 @@ def click_role_candidate(page: Any, candidate: dict[str, Any]) -> bool:
         title = page.locator(f'{HOTJOB_CARDS}[id="{card_id}"] .pos-title-item')
         title.wait_for(state="visible", timeout=20000)
         if title.inner_text().strip() != candidate["title"]:
-            raise ValueError("岗位列表已更新，点击目标与候选岗位不一致")
+            raise UnsafeRoleDetail("岗位列表已更新，点击目标与候选岗位不一致")
         with page.expect_popup(timeout=15000) as popup:
             title.click()
         detail = popup.value
@@ -206,7 +206,7 @@ def click_role_candidate(page: Any, candidate: dict[str, Any]) -> bool:
         parsed = urlparse(detail.url)
         if (parsed.scheme != "https" or parsed.hostname != urlparse(page.url).hostname
                 or not is_hotjob_page(detail.url, "posDetail")):
-            raise ValueError("岗位详情已跳转到其他页面")
+            raise UnsafeRoleDetail("岗位详情已跳转到其他页面")
         detail.get_by_text(candidate["title"], exact=True).first.wait_for(state="visible", timeout=15000)
         return True
     page_number = candidate.get("page_number")
@@ -214,7 +214,7 @@ def click_role_candidate(page: Any, candidate: dict[str, Any]) -> bool:
         control = candidate["locator"]
         lines = [" ".join(line.split()) for line in control.inner_text(timeout=5000).splitlines() if line.strip()]
         if not lines or lines[0] != candidate["title"]:
-            raise ValueError("岗位列表已更新，点击目标与候选岗位不一致")
+            raise UnsafeRoleDetail("岗位列表已更新，点击目标与候选岗位不一致")
         if control.get_attribute("target", timeout=5000) == "_blank":
             with page.expect_popup(timeout=10000) as popup:
                 control.click(timeout=10000)
@@ -229,12 +229,12 @@ def click_role_candidate(page: Any, candidate: dict[str, Any]) -> bool:
     title.wait_for(state="visible", timeout=10000)
     cards = page.locator(".right-content-item").filter(has=title)
     if cards.count() != 1:
-        raise ValueError("推荐岗位在页面上不唯一，无法确认点击目标")
+        raise UnsafeRoleDetail("推荐岗位在页面上不唯一，无法确认点击目标")
     cards.click()
     page.wait_for_url(lambda url: urlparse(str(url)).path == "/jobDetail", timeout=10000)
     page.locator(".box-align-content").first.wait_for(state="visible", timeout=15000)
     if candidate["title"] not in page.locator("body").inner_text():
-        raise ValueError("岗位详情标题与所选岗位不一致")
+        raise UnsafeRoleDetail("岗位详情标题与所选岗位不一致")
     candidate["description"] = _boshuo_description(page)
     return True
 
@@ -263,13 +263,18 @@ def _detail_context(content: str) -> str:
 def _read_generic_detail(page: Any, candidate: dict[str, Any]) -> tuple[str, str]:
     list_url = page.url
     host = urlparse(list_url).hostname
+
+    def allowed(url: str) -> bool:
+        parsed = urlparse(url)
+        return (parsed.scheme == "https" and parsed.hostname == host) or same_http_origin(url, list_url)
+
     href = candidate.get("href") or ""
     detail_url = urljoin(list_url, href) if href and not href.startswith("#") else ""
     destination = urlparse(detail_url)
-    if destination.scheme in {"http", "https"} and (destination.scheme != "https" or destination.hostname != host):
-        raise ValueError("岗位详情链接不在当前招聘网站")
+    if destination.scheme in {"http", "https"} and not allowed(detail_url):
+        raise UnsafeRoleDetail("岗位详情链接不在当前招聘网站")
     original_tabs = page.context.pages
-    direct_link = destination.scheme == "https" and detail_url != list_url
+    direct_link = destination.scheme in {"http", "https"} and detail_url != list_url
     separate_tab = False
     try:
         if direct_link:
@@ -281,14 +286,13 @@ def _read_generic_detail(page: Any, candidate: dict[str, Any]) -> tuple[str, str
             separate_tab = popup is not None
             detail = popup or page
         if detail.url == "about:blank":
-            detail.wait_for_url(lambda url: urlparse(str(url)).scheme == "https", timeout=5000)
-        parsed = urlparse(detail.url)
-        if parsed.scheme != "https" or parsed.hostname != host:
-            raise ValueError("岗位详情跳转到了其他网站")
+            detail.wait_for_url(lambda url: allowed(str(url)), timeout=5000)
+        if not allowed(detail.url):
+            raise UnsafeRoleDetail("岗位详情跳转到了其他网站")
         detail.get_by_text(DETAIL_LABEL).first.wait_for(state="visible", timeout=5000)
         body = detail.locator("body").inner_text(timeout=5000)
         if candidate["title"] not in " ".join(body.split()):
-            raise ValueError("岗位详情标题与列表不一致")
+            raise UnsafeRoleDetail("岗位详情标题与列表不一致")
         markers = list(DETAIL_LABEL.finditer(body))
         starts = [*(marker.start() for marker in markers), len(body)]
         content = "\n".join(body[start:end].strip() for start, end in zip(starts, starts[1:]))
@@ -330,12 +334,14 @@ def read_role_details(page: Any, candidates: list[dict[str, Any]],
                 details.first.wait_for(state="visible", timeout=15000)
                 body = page.locator("body").inner_text()
                 if candidate["title"] not in body:
-                    raise ValueError("岗位详情标题与列表不一致")
+                    raise UnsafeRoleDetail("岗位详情标题与列表不一致")
                 content = candidate.get("description") or _boshuo_description(page)
                 if not content:
                     raise ValueError("岗位详情未显示职责或要求")
                 enriched.append({**candidate, "context": _detail_context(content),
                                  "description": content, "detail_url": page.url})
+            except UnsafeRoleDetail as exc:
+                enriched.append({**candidate, "unsafe_detail": True, "detail_error": str(exc)})
             except Exception as exc:
                 enriched.append({**candidate, "detail_error": str(exc).splitlines()[0][:160]})
     finally:
@@ -347,23 +353,39 @@ def read_role_details(page: Any, candidates: list[dict[str, Any]],
 
 
 def choose_role(candidates: list[dict[str, str]], profile: dict[str, str], llm: LLMClient,
-                task_id: str | None = None, requested_role: str = "") -> dict[str, Any]:
+                task_id: str | None = None, requested_role: str = "", *,
+                recruitment_notice: str | None = None) -> dict[str, Any]:
     if not candidates:
         raise ValueError("招聘页面没有可识别的具体岗位")
-    prompt = build_role_selection_prompt(*_career_preferences(profile), candidates, requested_role)
-    answer = llm.complete_json(prompt, trace_metadata={"task_id": task_id, "task_type": "role_selection"} if task_id else None,
-                               trace_name="select-job-role")
-    if not isinstance(answer, dict) or type(answer.get("choice")) is not int:
-        raise ModelError("岗位选择结果格式错误")
-    index = answer["choice"]
+    plan, education = _career_preferences(profile)
+    prompt = build_role_selection_prompt(plan, education, candidates, requested_role,
+                                         recruitment_notice=recruitment_notice)
+    metadata = {"task_id": task_id, "task_type": "role_selection"} if task_id else None
+    blocked = set()
+    for attempt in range(2):
+        answer = llm.complete_json(prompt, trace_metadata=metadata, trace_name="select-job-role")
+        if not isinstance(answer, dict) or type(answer.get("choice")) is not int:
+            raise ModelError("岗位选择结果格式错误")
+        index = answer["choice"]
+        exclusions = answer.get("blocked_indices", [])
+        if not isinstance(exclusions, list) or any(type(i) is not int or not 0 <= i < len(candidates)
+                                                   for i in exclusions):
+            raise ModelError("硬性条件排除列表格式错误")
+        blocked.update(exclusions)
+        if index in blocked:
+            raise ModelError("模型选中了已明确不符合硬性条件的岗位，已停止投递")
+        if index not in (-1, -2) or (index == -1 and len(blocked) == len(candidates)):
+            break
+        if attempt:
+            raise ModelError("模型复选后仍未给出有效岗位，也未确认全部岗位存在硬性冲突，未投递")
+        prompt = replace(prompt, system=prompt.system + (
+            f"上次未选出岗位。已经明确排除的 index 为 {sorted(blocked)}。"
+            "请重新比较其余岗位，资料缺失只在理由中说明。必须给出一个可选 index，全部硬性冲突时列出所有排除项并返回 -1。"
+        ))
     reason = answer.get("reason")
     reason = reason.strip()[:300] if isinstance(reason, str) else ""
     if index == -1:
-        raise NoSuitableRole(reason or "未找到与目标或个人资料匹配的岗位")
-    if index == -2:
-        if answer.get("missing_job_details") is True:
-            raise ValueError(reason or "岗位详情缺少判断所需的内容")
-        raise RoleMatchUncertain(reason or "现有资料不足以确认有符合自动投递条件的岗位")
+        raise NoSuitableRole(reason or "全部候选岗位均存在明确的硬性条件冲突")
     if not 0 <= index < len(candidates):
         raise ModelError("模型选择了候选列表之外的岗位")
     selected = candidates[index]
@@ -372,7 +394,8 @@ def choose_role(candidates: list[dict[str, str]], profile: dict[str, str], llm: 
 
 def _career_preferences(profile: dict[str, str]) -> tuple[str, dict[str, str]]:
     return profile.get("career_plan_text", "").strip(), {key: profile.get(key, "") for key in (
-        "highest_education", "undergraduate_major", "masters_major", "doctorate_major",
+        "highest_education", "highest_education_period", "undergraduate_major", "masters_major", "doctorate_major",
+        "undergraduate_major_code", "masters_major_code", "doctorate_major_code",
     )}
 
 

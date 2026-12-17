@@ -5,6 +5,7 @@ import unittest
 import json
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -16,6 +17,46 @@ from openhaven.storage import ApplicationRecord, JsonStateStore, PostgresStateSt
 
 
 class JsonStateStoreTests(unittest.TestCase):
+    def test_application_preflight_moves_chains_and_cycles_without_overwriting(self) -> None:
+        for pairs in ((("A", "B"), ("B", "C")), (("A", "B"), ("B", "A"))):
+            with self.subTest(pairs=pairs), tempfile.TemporaryDirectory() as directory:
+                state = JsonStateStore(Path(directory) / "state.json")
+                for start, actual in pairs:
+                    state.upsert_application(ApplicationRecord("rec:" + start, "公司", actual, None,
+                                                               "2026-01-01", None, "", "已投递", notes=start))
+                self.assertEqual(state.application_status("rec", "B"), "已投递")
+                self.assertEqual({(r.application_id, r.requested_role, r.notes) for r in state.list_applications()},
+                                 {("rec:" + actual, start, start) for start, actual in pairs})
+
+    def test_ambiguous_application_conflict_preserves_every_record(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            state = JsonStateStore(Path(directory) / "state.json")
+            for key in ("A", "B"):
+                state.upsert_application(ApplicationRecord("rec:" + key, "公司", "C", None,
+                                                           "2026-01-01", None, "", "已投递"))
+            before = state.path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "核对台账"):
+                state.application_status("rec", "A")
+            self.assertEqual(state.path.read_bytes(), before)
+
+    def test_submission_reserved_once_across_store_instances(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            record = ApplicationRecord("rec:A", "公司", "A", None, "2026-01-01", None, "", "已投递")
+            def reserve(store):
+                try:
+                    store.begin_submission(record)
+                    return True
+                except ValueError:
+                    return False
+            with ThreadPoolExecutor(2) as pool:
+                self.assertEqual(sum(pool.map(reserve, [JsonStateStore(path), JsonStateStore(path)])), 1)
+            state = JsonStateStore(path)
+            self.assertEqual(state.application_status("rec", "A"), "提交中")
+            state.upsert_application(record)
+            state.clear_pending_submission("rec", "A")
+            self.assertFalse(reserve(state))
+
     def test_optimized_resume_versions_are_encrypted_and_scoped(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "state.json"
@@ -166,6 +207,59 @@ class JsonStateStoreTests(unittest.TestCase):
 
 
 class PostgresStateStoreTests(unittest.TestCase):
+    @patch.dict(sys.modules, {"psycopg.types.json": types.SimpleNamespace(Jsonb=lambda data: data)})
+    def test_recovery_queues_task_and_releases_only_pending_role_in_one_transaction(self) -> None:
+        store = PostgresStateStore.__new__(PostgresStateStore)
+        store.database_url = "test"
+        store._psycopg = MagicMock()
+        connect = store._psycopg.connect
+        cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        task = {"task_id": "t", "record_id": "rec", "status": "queued"}
+        store.save_task(task, retry_role="工程师")
+        connect.assert_called_once_with("test")
+        update, insert = cursor.execute.call_args_list
+        self.assertIn("= '提交中'", update.args[0])
+        path = ["applications", "rec:工程师", "status"]
+        self.assertEqual(update.args[1], (path, "待投递", path))
+        self.assertIn("INSERT INTO async_tasks", insert.args[0])
+        self.assertEqual(insert.args[1][3], task)
+
+    def test_application_lock_uses_direct_session_and_closes_on_contention(self) -> None:
+        store = PostgresStateStore.__new__(PostgresStateStore)
+        store.direct_url = "direct"
+        store._psycopg = MagicMock()
+        connection = store._psycopg.connect.return_value
+        connection.execute.return_value.fetchone.side_effect = [(False,), (True,)]
+        self.assertIsNone(store.try_application_lock("rec"))
+        store._psycopg.connect.assert_called_once_with("direct", autocommit=True)
+        self.assertIn("pg_try_advisory_lock", connection.execute.call_args.args[0])
+        connection.close.assert_called_once()
+        connection.close.reset_mock()
+        guard = store.try_application_lock("rec")
+        connection.close.assert_not_called()
+        guard.close()
+        connection.close.assert_called_once()
+
+    @patch.dict(sys.modules, {"psycopg.types.json": types.SimpleNamespace(Jsonb=lambda data: data)})
+    def test_submission_locks_and_updates_the_same_database_row(self) -> None:
+        store = PostgresStateStore.__new__(PostgresStateStore)
+        store.database_url = "test"
+        connect = MagicMock()
+        cursor = connect.return_value.__enter__.return_value.cursor.return_value.__enter__.return_value
+        store._psycopg = types.SimpleNamespace(connect=connect)
+        cursor.fetchone.return_value = ({"applications": {}},)
+        record = ApplicationRecord("rec:A", "公司", "A", None, "2026-01-01", None, "", "已投递")
+        store.begin_submission(record)
+        connect.assert_called_once_with("test")
+        self.assertIn("FOR UPDATE", cursor.execute.call_args_list[-2].args[0])
+        query, params = cursor.execute.call_args.args
+        self.assertIn("UPDATE openhaven_state", query)
+        self.assertEqual(params[0]["applications"]["rec:A"]["status"], "提交中")
+        cursor.reset_mock()
+        with self.assertRaisesRegex(ValueError, "重复提交"):
+            store.begin_submission(record)
+        self.assertFalse(any(call.args[0].startswith("UPDATE") for call in cursor.execute.call_args_list))
+
     def test_optimized_resume_uses_encrypted_bytes_in_dedicated_table(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             resume = {"role": "算法岗", "name": "申请人", "sections": [], "docx_base64": "sample-file"}

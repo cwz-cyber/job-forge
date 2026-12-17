@@ -20,13 +20,14 @@ from pypdf import PdfWriter
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from openhaven import lnjttz  # noqa: E402
 from openhaven.application_tasks import ApplicationTask  # noqa: E402
 from openhaven.lark_jobs import Job  # noqa: E402
 from openhaven.llm import OpenAICompatibleClient, ScriptedLLM  # noqa: E402
 from openhaven.resume import RESUME_LAYOUT_VERSION  # noqa: E402
 from openhaven.resume_check import REQUIRED_CHECKS, check_resume  # noqa: E402
 from openhaven.resume_pdf import _resume_html  # noqa: E402
-from openhaven.storage import JsonStateStore  # noqa: E402
+from openhaven.storage import ApplicationRecord, JsonStateStore  # noqa: E402
 from openhaven.web import JobWebService, make_handler  # noqa: E402
 
 
@@ -135,6 +136,8 @@ class JobWebServiceTests(unittest.TestCase):
             "choices": [{"message": {"content": json.dumps(answer)}}],
             "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
         }).encode()
+        extraction = json.loads(response)
+        extraction["choices"][0]["message"]["content"] = json.dumps({"scope": "job", "requirements": ["接口设计"]})
         generation = Mock()
         observe = Mock(side_effect=lambda **_: nullcontext(generation))
         langfuse = SimpleNamespace(get_client=lambda: SimpleNamespace(start_as_current_observation=observe))
@@ -143,22 +146,29 @@ class JobWebServiceTests(unittest.TestCase):
         with patch.object(self.service, "_article_llm", return_value=client), \
                 patch.dict(os.environ, {"LANGFUSE_PUBLIC_KEY": "public", "LANGFUSE_SECRET_KEY": "secret"}), \
                 patch.dict(sys.modules, {"langfuse": langfuse}), \
-                patch("openhaven.llm.urllib.request.urlopen", side_effect=lambda *_a, **_kw: BytesIO(response)) as send:
+                patch("openhaven.llm.urllib.request.urlopen", side_effect=[BytesIO(response), BytesIO(json.dumps(extraction).encode()), BytesIO(response)]) as send:
             self.service.optimize_resume({"role": "工程师", "jd_text": "接口设计"})
             task.optimize_resume("工程师", "接口设计")
 
-        self.assertEqual(observe.call_count, 2)
-        for call, task_id in zip(observe.call_args_list, (None, "resume-task")):
+        self.assertEqual(observe.call_count, 3)
+        selection = observe.call_args_list[1].kwargs
+        self.assertEqual(selection["name"], "extract-resume-requirements")
+        self.assertIsNone(selection["input"])
+        self.assertEqual(selection["metadata"]["task_id"], "resume-task")
+        for call, task_id in zip(observe.call_args_list[::2], (None, "resume-task")):
             observation = call.kwargs
             self.assertEqual(observation["name"], "optimize-resume")
             self.assertEqual(observation["as_type"], "generation")
             self.assertEqual(observation["metadata"]["task_type"], "resume_optimization")
             self.assertEqual(observation["metadata"].get("task_id"), task_id)
             self.assertIsNone(observation["input"])
-        self.assertEqual(generation.update.call_count, 2)
+        generation.update.assert_any_call(metadata={"scope": "job"})
+        usage = []
         for call in generation.update.call_args_list:
             self.assertNotIn("output", call.kwargs)
-            self.assertEqual(call.kwargs["usage_details"]["total_tokens"], 16)
+            if "usage_details" in call.kwargs:
+                usage.append(call.kwargs["usage_details"]["total_tokens"])
+        self.assertEqual(usage, [16, 16, 16])
         request = json.loads(send.call_args.args[0].data)
         prompt, _ = json.JSONDecoder().raw_decode(request["messages"][1]["content"])
         self.assertEqual(prompt["基本简历"], source)
@@ -172,7 +182,9 @@ class JobWebServiceTests(unittest.TestCase):
         revised = _project("负责系统联调。")
         model = ScriptedLLM([
             {"sections": {"projects": [{"text": first, "source": source}]}},
+            {"scope": "job", "requirements": ["系统联调"]},
             {"edits": [{"section": "项目经验", "index": 0, "text": revised, "source": source}]},
+            {"scope": "job", "requirements": ["系统联调"]},
         ])
         checks = {name: {"status": "pass", "message": "通过"} for name in REQUIRED_CHECKS}
         passed = {"status": "pass", "checks": checks}
@@ -193,7 +205,7 @@ class JobWebServiceTests(unittest.TestCase):
         self.assertEqual(reused["sections"], automated["sections"])
         self.assertEqual(reused["pdf_base64"], automated["pdf_base64"])
         self.assertEqual(reused["quality_check"]["repair_attempts"], 0)
-        self.assertEqual(len(model.prompts), 2)
+        self.assertEqual(len(model.prompts), 4)
 
         self.service.state = JsonStateStore(self.service.state.path)
         handler_type = make_handler(self.service)
@@ -203,6 +215,157 @@ class JobWebServiceTests(unittest.TestCase):
         handler.do_GET()
         handler._send.assert_called_once_with(HTTPStatus.OK, {"resume": reused})
         self.assertEqual(self.service.latest_optimized_resume("unknown", role), {"resume": None})
+
+    def test_application_regenerates_after_base_resume_changes_and_reuses_only_current_source(self) -> None:
+        old, new = _project(name="旧项目"), _project(name="新项目")
+        role = self.job.roles
+        task = ApplicationTask("resume-task", self.job, role, _resume_optimizer=self.service.tasks.resume_optimizer)
+        selection = {"scope": "job", "requirements": ["负责接口设计"]}
+        responses = []
+        for text in (old, new, new):
+            responses.extend([selection, {"sections": {"projects": [{"text": text, "source": text}]}}])
+        model = ScriptedLLM([*responses, selection])
+        with patch.object(self.service, "_article_llm", return_value=model):
+            self.service.state.save_candidate_info({"name": "甲", "resume_text": old})
+            first = task.optimize_resume(role, "负责接口设计")
+            self.service.state.save_candidate_info({"name": "乙", "resume_text": new})
+            latest = task.prepare_application_resume(role, playwright=None)
+            self.assertNotEqual(first["source_sha256"], latest["source_sha256"])
+            self.assertEqual(latest["name"], "乙")
+            self.assertEqual(latest["sections"][0]["bullets"], [new])
+            self.assertEqual(latest["jd_text"], "负责接口设计")
+            legacy = latest.copy()
+            del legacy["source_sha256"]
+            self.service.state.save_optimized_resume(self.job.record_id, legacy)
+            task.prepare_application_resume(role, playwright=None)
+            self.assertEqual(len(model.prompts), 6)
+            task.prepare_application_resume(role, playwright=None)
+            self.assertEqual(len(model.prompts), 7)
+            self.service.remove_resume()
+            with self.assertRaisesRegex(ValueError, "上传基本简历"):
+                task.prepare_application_resume(role, playwright=None)
+
+    def test_application_stops_if_source_changes_during_review(self) -> None:
+        text = _project()
+        self.service.state.save_candidate_info({"resume_text": text})
+        model = ScriptedLLM([{"scope": "job", "requirements": ["负责接口设计"]},
+                             {"sections": {"projects": [{"text": text, "source": text}]}}])
+        task = ApplicationTask("resume-task", self.job, self.job.roles, _resume_optimizer=self.service.tasks.resume_optimizer)
+
+        def render(*args, **kwargs):
+            self.service.remove_resume()
+            return b"%PDF-test"
+
+        with patch.object(self.service, "_article_llm", return_value=model), \
+             patch("openhaven.web.render_resume_pdf", side_effect=render):
+            with self.assertRaisesRegex(ValueError, "基本简历已变更"):
+                task.optimize_resume(self.job.roles, "负责接口设计")
+        self.assertIsNone(self.service.state.latest_optimized_resume(self.job.record_id, self.job.roles))
+
+    def test_single_role_major_is_a_valid_requirement_without_inventing_duties(self) -> None:
+        job = Job("rec_major", "示例公司", "工程师", "https://jobs.example/apply", None, "", "", (), (), "计算机")
+        task = ApplicationTask("resume-task", job, job.roles, _resume_optimizer=self.service.tasks.resume_optimizer)
+        degree = "示例大学｜本科 计算机科学与技术｜2020-2024"
+        source = _project() + "\n" + degree
+        self.service.state.save_candidate_info({"resume_text": source, "email": "fixture@example.com"})
+        model = ScriptedLLM([
+            {"scope": "education", "requirements": ["计算机"]},
+            {"sections": {"projects": [{"text": _project(), "source": _project()}],
+                          "education": [{"text": degree, "source": degree}]}},
+            {"requirements": [{"requirement": "计算机", "evidence": "计算机科学与技术"}], "typos": []},
+        ])
+        layout = ({"status": "pass", "message": "通过"},) * 3
+        with patch.object(self.service, "_article_llm", return_value=model), \
+             patch("openhaven.web.check_resume", wraps=check_resume) as review, \
+             patch("openhaven.resume_check.check_resume_layout", return_value=layout):
+            result = task.prepare_application_resume(job.roles, playwright=None)
+        self.assertEqual(result["quality_check"]["status"], "pass")
+        self.assertEqual(result["jd_text"], "专业要求：计算机")
+        self.assertEqual(json.loads(model.prompts[1].user)["核验要求"], ["计算机"])
+        self.assertEqual(review.call_args.kwargs["education_required"], ("计算机",))
+
+    def test_current_major_overrides_old_description_and_saved_resume(self) -> None:
+        job = Job("rec", "公司", "技术岗", "https://jobs.example/apply", None, "", "", (), (), "电子工程")
+        task = ApplicationTask("resume-task", job, job.roles, _resume_optimizer=self.service.tasks.resume_optimizer)
+        task.target_role_descriptions[job.roles] = "专业要求：旧专业"
+        self.service.state.save_candidate_info({"resume_text": _project()})
+        self.service.state.save_optimized_resume(job.record_id, {"role": job.roles, "jd_text": "专业要求：机械工程"})
+        model = ScriptedLLM([
+            {"scope": "education", "requirements": ["电子工程"]},
+            {"sections": {"projects": [{"text": _project(), "source": _project()}]}},
+        ])
+        with patch.object(self.service, "_article_llm", return_value=model):
+            result = task.prepare_application_resume(job.roles, playwright=None)
+        self.assertEqual(result["jd_text"], "专业要求：电子工程")
+        self.assertEqual(json.loads(model.prompts[1].user)["核验要求"], ["电子工程"])
+
+    def test_shared_major_does_not_authorize_unrelated_role(self) -> None:
+        job = Job("rec_major", "示例公司", "工程师、护士", "https://jobs.example/apply", None, "", "", (), (), "计算机")
+        task = ApplicationTask("resume-task", job, "工程师", _resume_optimizer=self.service.tasks.resume_optimizer)
+        self.service.state.save_candidate_info({"resume_text": _project()})
+        model = ScriptedLLM([{"scope": "insufficient", "requirements": []}])
+        with patch.object(self.service, "_article_llm", return_value=model), self.assertRaisesRegex(ValueError, "岗位要求"):
+            task.optimize_resume("工程师", "招聘若干，福利优厚")
+        self.assertEqual(len(model.prompts), 1)
+
+    def test_major_only_page_uses_same_role_announcement_before_cached_description(self) -> None:
+        source = _project("维护 Linux 服务器并排查网络故障")
+        self.service.state.save_candidate_info({"resume_text": source})
+        job = Job("rec_major", "示例公司", "工程师、护士", "https://jobs.example/apply", None, "", "", (), ())
+        task = ApplicationTask("resume-task", job, "工程师", _resume_optimizer=self.service.tasks.resume_optimizer)
+        task.flow_context["announcement_text"] = "工程师：维护 Linux 服务器并排查网络故障\n护士：护士执业证"
+        task.target_role_descriptions["工程师"] = "过时描述"
+        model = ScriptedLLM([
+            {"scope": "education", "requirements": ["计算机、软件工程"]},
+            {"scope": "job", "requirements": ["维护 Linux 服务器并排查网络故障"]},
+            {"sections": {"projects": [{"text": source, "source": source}]}},
+        ])
+        with patch.object(self.service, "_article_llm", return_value=model):
+            result = task.optimize_resume("工程师", "专业：计算机、软件工程")
+        self.assertNotIn("护士", model.prompts[1].user)
+        self.assertNotIn("过时描述", result["jd_text"])
+        self.assertEqual(json.loads(model.prompts[2].user)["核验要求"], ["计算机、软件工程", "维护 Linux 服务器并排查网络故障"])
+
+    def test_announcement_can_add_degree_to_major_without_adding_duties(self) -> None:
+        task = ApplicationTask("resume-task", self.job, "工程师", _resume_optimizer=self.service.tasks.resume_optimizer)
+        task.flow_context["announcement_text"] = "工程师：本科及以上"
+        self.service.state.save_candidate_info({"resume_text": _project()})
+        model = ScriptedLLM([
+            {"scope": "education", "requirements": ["计算机"]},
+            {"scope": "education", "requirements": ["本科及以上"]},
+            {"sections": {"projects": [{"text": _project(), "source": _project()}]}},
+        ])
+        with patch.object(self.service, "_article_llm", return_value=model):
+            result = task.optimize_resume("工程师", "专业要求：计算机")
+        self.assertEqual(result["jd_text"], "专业要求：计算机\n本科及以上")
+        self.assertEqual(json.loads(model.prompts[2].user)["核验要求"], ["计算机", "本科及以上"])
+
+    def test_announcement_keeps_omitted_degree_but_excludes_preferences(self) -> None:
+        task = ApplicationTask("resume-task", self.job, "工程师", _resume_optimizer=self.service.tasks.resume_optimizer)
+        task.flow_context["announcement_text"] = "工程师：专业要求：软件工程、计算机。学历要求：硕士及以上。博士优先。"
+        self.service.state.save_candidate_info({"resume_text": _project()})
+        model = ScriptedLLM([
+            {"scope": "education", "requirements": ["软件工程、计算机"]},
+            {"sections": {"projects": [{"text": _project(), "source": _project()}]}},
+        ])
+        with patch.object(self.service, "_article_llm", return_value=model):
+            result = task.optimize_resume("工程师", "")
+        self.assertEqual(result["jd_text"], "软件工程、计算机\n硕士及以上")
+        self.assertEqual(json.loads(model.prompts[1].user)["核验要求"], ["软件工程、计算机", "硕士及以上"])
+
+    def test_major_with_real_duties_or_skills_reaches_resume_review(self) -> None:
+        source = _project("负责服务器巡检，熟悉 Linux。")
+        self.service.state.save_candidate_info({"resume_text": source})
+        job = Job("rec_major", "示例公司", "工程师", "https://jobs.example/apply", None, "", "", (), (), "计算机")
+        task = ApplicationTask("resume-task", job, job.roles, _resume_optimizer=self.service.tasks.resume_optimizer)
+        for description in ("专业要求：计算机，需熟悉 Linux 并负责服务器巡检",
+                            "专业：计算机、软件工程，负责服务器巡检", "专业要求：计算机\n岗位职责：服务器巡检",
+                            "专业要求：计算机，熟悉 Linux", "专业要求：计算机，维护 Linux 服务器并排查网络故障"):
+            model = ScriptedLLM([{"scope": "job", "requirements": [description]},
+                                 {"sections": {"projects": [{"text": source, "source": source}]}}])
+            with self.subTest(description=description), patch.object(self.service, "_article_llm", return_value=model):
+                result = task.prepare_application_resume(job.roles, description, playwright=None)
+                self.assertEqual(result["jd_text"], description)
 
     def test_resume_retries_a_truncated_completion_and_stores_the_repaired_document(self) -> None:
         source = _project("负责接口设计和测试。")
@@ -466,8 +629,8 @@ class JobWebServiceTests(unittest.TestCase):
         gap = {"requirement": "部署 Docker 服务", "evidence": ""}
         needs_repair = {"requirements": [matched, gap], "typos": []}
         passed = {"requirements": [matched, {**gap, "evidence": "部署 Docker 服务"}], "typos": []}
-        selection = {"requirements": ["设计接口", "部署 Docker 服务"]}
-        responses = [sections(drafts[0]), selection, needs_repair, *([{"edits": []}] * 3), sections(drafts[0])]
+        selection = {"scope": "job", "requirements": ["设计接口", "部署 Docker 服务"]}
+        responses = [selection, sections(drafts[0]), needs_repair, *([{"edits": []}] * 3), sections(drafts[0])]
         for draft in drafts[1:-1]:
             responses.extend((edit(draft), needs_repair))
         responses.extend((sections(drafts[-1]), passed))
@@ -538,6 +701,77 @@ class JobWebServiceTests(unittest.TestCase):
         self.assertEqual(records[0].application_id, "rec_manual:工程师")
         self.assertEqual(records[0].notes, "用户手动标记")
 
+    def test_manual_mark_distinguishes_two_listed_roles_but_keeps_unlisted_alias(self) -> None:
+        for record_id, actual in (("current", "后端工程师"), ("legacy", "后端工程师"), ("alias", "平台工程师")):
+            with self.subTest(record_id=record_id), patch("openhaven.web.LarkJobs") as source:
+                job = Job(record_id, "示例公司", "工程师、后端工程师", None, None, "", "", (), ())
+                source.return_value.get_job.return_value = job
+                source.return_value.list_jobs.return_value = ([job], False)
+                key = "工程师" if record_id == "legacy" else actual
+                self.service.state.upsert_application(ApplicationRecord(
+                    f"{record_id}:{key}", job.company, actual, None, "2026-12-16", None, "", "已投递",
+                    requested_role="" if record_id == "legacy" else "工程师"))
+                expected = "工程师" if record_id == "alias" else actual
+                self.assertEqual(self.service.list_jobs()["jobs"][0]["applied_roles"], [expected])
+                for _ in range(2):
+                    self.service.mark_submitted({"record_id": record_id, "role": "工程师"})
+                row = self.service.list_jobs()["jobs"][0]
+                ids = {item.application_id for item in self.service.state.list_applications()
+                       if item.application_id.startswith(record_id + ":")}
+                if record_id == "alias":
+                    self.assertEqual(ids, {"alias:平台工程师"})
+                    self.assertEqual(self.service._application_role(job, {}), "后端工程师")
+                else:
+                    self.assertEqual(ids, {f"{record_id}:后端工程师", f"{record_id}:工程师"})
+                    self.assertEqual(row["applied_roles"], ["工程师", "后端工程师"])
+                    self.assertEqual(row["application_status"], "submitted")
+                    with self.assertRaisesRegex(ValueError, "均已投递"):
+                        self.service._application_role(job, {})
+
+    def test_replayed_recovery_request_cannot_start_another_attempt(self) -> None:
+        attempts = []
+        state = self.service.state
+        task_id = "c" * 32
+        state.save_task({"task_id": task_id, "record_id": self.job.record_id, "job": self.job.to_dict(),
+                         "role": self.job.roles, "status": "running", "current_step": "submit"})
+
+        def runner(task, *_):
+            attempts.append(task.task_id)
+            state.begin_submission(ApplicationRecord.submission(task.job, task.role, task.role))
+            return {"status": "unverified"}
+
+        def post(action, token):
+            handler_type = make_handler(self.service)
+            handler = handler_type.__new__(handler_type)
+            handler._send = Mock()
+            handler.headers = {"X-Recovery-Id": token} if token else {}
+            handler.path = f"/api/applications/{task_id}/{action}"
+            handler.do_POST()
+            return handler._send.call_args.args[0]
+
+        self.service.tasks.runner = runner
+        self.service.tasks.flow_parser = None
+        old = self.service.get_task(task_id)["recovery_id"]
+        self.assertTrue(old)
+        self.assertEqual(self.service.list_active_tasks()["tasks"][0]["recovery_id"], old)
+        self.assertEqual(post("resume", ""), HTTPStatus.BAD_REQUEST)
+        self.assertEqual(post("resume", old), HTTPStatus.OK)
+        for _ in range(300):
+            current = self.service.get_task(task_id)
+            if current["current_step"] == "recovery_check":
+                break
+            time.sleep(0.01)
+        new = current["recovery_id"]
+        self.assertTrue(new)
+        self.assertNotEqual(new, old)
+        for action in ("resume", "cancel"):
+            for stale in ("", old):
+                self.assertEqual(post(action, stale), HTTPStatus.BAD_REQUEST)
+        self.assertEqual(attempts, [task_id])
+        self.assertEqual(state.application_status(self.job.record_id, self.job.roles), "提交中")
+        self.assertEqual(post("cancel", new), HTTPStatus.OK)
+        self.assertEqual(self.service.get_task(task_id)["status"], "cancelled")
+
     def test_manual_mark_finishes_recovered_task(self) -> None:
         task_id = "d" * 32
         self.service.state.save_task({
@@ -549,10 +783,25 @@ class JobWebServiceTests(unittest.TestCase):
         self.assertEqual(self.service.get_task(task_id)["current_step"], "recovery_check")
         with patch("openhaven.web.LarkJobs") as source:
             source.return_value.get_job.return_value = self.job
-            result = self.service.mark_submitted({"record_id": self.job.record_id, "role": "工程师"})
+            payload = {"record_id": self.job.record_id, "role": "工程师", "task_id": task_id}
+            for invalid in ("", "previous"):
+                with self.assertRaisesRegex(ValueError, "状态已变化"):
+                    self.service.mark_submitted({**payload, "recovery_id": invalid})
+                self.assertEqual(self.service.state.list_applications(), [])
+            payload["recovery_id"] = self.service.get_task(task_id)["recovery_id"]
+            result = self.service.mark_submitted(payload)
+            with self.assertRaisesRegex(ValueError, "状态已变化"):
+                self.service.mark_submitted(payload)
         self.assertEqual(self.service.get_task(task_id)["status"], "submitted")
         self.assertEqual(result["opened_role"], "AI智能体设计与开发工程师")
-        self.assertEqual(self.service.state.list_applications()[0].role, "AI智能体设计与开发工程师")
+        record, = self.service.state.list_applications()
+        self.assertEqual(record.role, "AI智能体设计与开发工程师")
+        self.assertEqual(record.application_id, f"{self.job.record_id}:{record.role}")
+        with patch("openhaven.web.LarkJobs") as source:
+            source.return_value.list_jobs.return_value = ([self.job], False)
+            self.assertEqual(self.service.list_jobs()["jobs"][0]["application_status"], "submitted")
+        with self.assertRaisesRegex(ValueError, "均已投递"):
+            self.service._application_role(self.job, {})
 
     def test_status_filter_scans_later_lark_pages(self) -> None:
         full = Job("rec_full", "已投递公司", "工程师", None, None, "", "", (), ())
@@ -641,7 +890,7 @@ class JobWebServiceTests(unittest.TestCase):
         job = Job("rec_multi", "示例公司", "已投岗位、设备运维岗、软件开发岗", "https://jobs.example/apply",
                   None, "", "", (), ())
         self.service.save_candidate_info({"career_plan_text": "从事软件和数字化产品开发"})
-        llm = ScriptedLLM([{"choices": [1]}])
+        llm = ScriptedLLM([{"choice": 1, "blocked_indices": [], "reason": "开发方向匹配"}])
         with patch("openhaven.web.LarkJobs") as source, patch.object(self.service, "_article_llm", return_value=llm), \
                 patch.object(self.service.tasks, "start", return_value={"task_id": "f" * 32}) as start:
             source.return_value.get_job.return_value = job
@@ -712,8 +961,137 @@ class JobWebServiceTests(unittest.TestCase):
         self.assertEqual(result["application_mode"], "guided")
         self.assertEqual(result["required_fields"], ["name", "email", "phone"])
 
+    def test_http_entry_keeps_original_port_and_uses_browser_after_announcement(self) -> None:
+        url = "http://jobs.example:8090/jtzp_web/login"
+        job = Job("rec_other", "其他公司", "工程师", url, "https://mp.weixin.qq.com/s/example", "", "", (), ())
+        page = {"title": "招聘公告", "content": "登录网站报名", "images": [], "links": []}
+        model = ScriptedLLM([{"method": "网上报名", "method_evidence": "登录网站报名", "steps": [], "note": ""}])
+        started = threading.Event()
+        calls = []
+
+        def run(task, contact, site, state, profile):
+            calls.append((task.job.application_url, task.flow_source_type, site))
+            started.set()
+            return {"status": "failed", "detail": "测试结束"}
+
+        with patch("openhaven.web.LarkJobs") as source, patch.object(self.service.tasks, "runner", run), \
+                patch.object(self.service, "_article_llm", return_value=model), \
+                patch("openhaven.web.web_fetch_article", return_value=page):
+            source.return_value.get_job.return_value = job
+            source.return_value.list_jobs.return_value = ([job], False)
+            row = self.service.list_jobs()["jobs"][0]
+            self.assertTrue(row["can_apply"])
+            self.assertEqual(row["application_mode"], "guided")
+            result = self.service.apply({"record_id": job.record_id, "role": "工程师"})
+            self.assertTrue(started.wait(3))
+            self.assertEqual(calls, [(url, "announcement", None)])
+            for _ in range(100):
+                if self.service.tasks.get(result["task_id"])["status"] == "failed":
+                    break
+                time.sleep(0.01)
+
+    def test_account_mode_requires_an_explicit_choice_and_the_matching_site(self) -> None:
+        job = Job("rec_other", "公司", "工程师", "http://zp.lnjttz.cn:8090/jtzp_web/login",
+                  None, "", "", (), ())
+        payload = {"record_id": job.record_id, "role": "工程师"}
+        with patch("openhaven.web.LarkJobs") as source, patch.object(self.service.tasks, "start") as start:
+            source.return_value.get_job.return_value = job
+            source.return_value.list_jobs.return_value = ([job, self.job], False)
+            self.assertEqual([row["account_assistance"] for row in self.service.list_jobs()["jobs"]], [True, False])
+            self.service.apply(payload)
+            self.assertEqual(start.call_args.kwargs["account_mode"], "manual")
+            with self.assertRaisesRegex(ValueError, "身份证号"):
+                self.service.apply({**payload, "account_mode": "login"})
+            self.service.save_candidate_info({"id_number": "example", "name": "示例", "phone": "test"})
+            self.service.apply({**payload, "account_mode": "register"})
+            self.assertEqual(start.call_args.kwargs["account_mode"], "register")
+            source.return_value.get_job.return_value = self.job
+            with self.assertRaisesRegex(ValueError, "不支持"):
+                self.service.apply({**payload, "account_mode": "register"})
+
+    def test_non_lnjttz_ranking_uses_notice_and_reselects_with_missing_details(self) -> None:
+        task = ApplicationTask("demo", self.job, "工程师", flow_context={"announcement_text": "研究员仅限博士"})
+        self.service.state.save_candidate_info({"highest_education": "硕士", "highest_education_period": "2024-2027"})
+        rows = [{"title": title, "context": title} for title in ("研究员", "工程师")]
+        model = ScriptedLLM([{"choice": -1, "blocked_indices": [0]}, {"choice": 1, "blocked_indices": [0]}])
+        with patch.object(self.service, "_article_llm", return_value=model):
+            match = self.service._rank_roles(task, rows)
+        self.assertEqual(match["title"], "工程师")
+        self.assertEqual(len(model.prompts), 2)
+        prompt = json.loads(model.prompts[0].user)
+        self.assertEqual(prompt["招聘公告"], "研究员仅限博士")
+        self.assertEqual(prompt["教育背景"]["highest_education_period"], "2024-2027")
+
+    def test_website_ranking_skips_submitted_roles_and_preserves_original_indices(self) -> None:
+        task = ApplicationTask("demo", self.job, "工程师")
+        self.service.state.upsert_application(ApplicationRecord.submission(self.job, "已投岗位", "工程师"))
+        rows = [{"title": title, "context": title} for title in ("已投岗位", "会计", "工程师")]
+        model = ScriptedLLM([{"choice": 1, "blocked_indices": [0], "reason": "专业匹配"}])
+        with patch.object(self.service, "_article_llm", return_value=model):
+            match = self.service._rank_roles(task, rows)
+        self.assertEqual((match["index"], match["title"]), (2, "工程师"))
+        self.assertEqual([item["title"] for item in json.loads(model.prompts[0].user)["候选岗位"]], ["会计", "工程师"])
+
+    def test_lnjttz_uses_complete_list_and_notice_before_selecting_one_role(self) -> None:
+        job = Job("rec_lnjttz", "辽宁交投", "会计、工程师", "http://zp.lnjttz.cn:8090/jtzp_web/login",
+                  None, "", "", (), ())
+        task = ApplicationTask("demo", job, "会计", flow_context={"announcement_text": "工程师要求计算机类"})
+        rows = [{"title": "工程师", "context": f"公司{i} 专场{i}"} for i in range(12)]
+        model = ScriptedLLM([{"choice": 11, "reason": "专业和意向匹配"}])
+        with patch.object(self.service, "_article_llm", return_value=model):
+            self.service._application_role(job, {})
+            match = self.service._rank_roles(task, rows)
+        self.assertEqual(len(model.prompts), 1)
+        request = json.loads(model.prompts[0].user)
+        self.assertEqual(request["投递目标"], job.roles)
+        self.assertEqual(request["招聘公告"], task.flow_context["announcement_text"])
+        self.assertEqual(len(request["候选岗位"]), 12)
+        self.assertEqual(match["index"], 11)
+        self.service.state.upsert_application(ApplicationRecord.submission(job, "工程师", "会计"))
+        with patch("openhaven.web.LarkJobs") as source:
+            source.return_value.list_jobs.return_value = ([job], False)
+            row = self.service.list_jobs()["jobs"][0]
+        self.assertEqual(row["application_status"], "submitted")
+        self.assertEqual(row["applied_roles"], ["工程师"])
+
+    def test_lnjttz_reselects_after_missing_details_and_uses_site_resume(self) -> None:
+        job = Job("rec_table", "辽宁交投", "会计、AI算法工程师", lnjttz.LOGIN, None, "", "", (), ())
+        self.service.state.save_candidate_info({"resume_text": "项目经历", "highest_education_period": "2024-2027"})
+        task = ApplicationTask("demo", job, "会计", _role_ranker=self.service._rank_roles,
+                               _resume_optimizer=self.service.optimize_resume)
+        rows = [{"title": title, "company": "信科公司", "session": "校园招聘", "detail": "",
+                 "description": "", "available": True, "applied": False} for title in ("会计", "AI算法工程师")]
+        pages = [{"rows": rows}]
+        model = ScriptedLLM([
+            {"choice": -2, "missing_job_details": True, "reason": "岗位职责未展示"},
+            {"choice": 1, "blocked_indices": [], "reason": "与项目经历相关，任职条件未知"},
+        ])
+        frame = Mock()
+        with patch.object(self.service, "_article_llm", return_value=model), \
+             patch.object(lnjttz, "_collect", return_value=pages), \
+             patch.object(lnjttz, "_locate", return_value=frame), \
+             patch.object(lnjttz, "_grid") as click, patch.object(lnjttz, "_outcome", return_value="success"):
+            result = lnjttz.apply_table(Mock(), task, self.service.state, None)
+        self.assertEqual(len(model.prompts), 2)
+        self.assertIn("相对最匹配", model.prompts[0].system)
+        self.assertNotIn("missing_job_details", model.prompts[0].schema_hint["properties"])
+        self.assertIn("2024-2027", model.prompts[0].user)
+        self.assertIn("重新比较", model.prompts[1].system)
+        self.assertEqual(task.opened_role, "AI算法工程师")
+        click.assert_called_once_with(frame, "apply", pages[0], 1)
+        self.assertEqual(result["status"], "submitted")
+        self.resume_render.assert_not_called()
+
+    def test_http_only_entry_skips_server_fetch(self) -> None:
+        job = Job("rec_http", "公司", "工程师", "http://jobs.example:8090/login", None, "", "", (), ())
+        with patch.object(self.service, "_article_llm", return_value=ScriptedLLM([])), \
+                patch("openhaven.web.web_fetch_application_page") as fetch:
+            result = self.service._parse_job_flow(ApplicationTask("test", job, job.roles))
+        self.assertEqual(result["source_url"], job.application_url)
+        fetch.assert_not_called()
+
     def test_announcement_does_not_replace_missing_application_link(self) -> None:
-        outside = Job("rec_other", "其他公司", "工程师", "http://other.example/apply",
+        outside = Job("rec_other", "其他公司", "工程师", None,
                       "https://other.example/notice", "", "", (), ())
         with patch("openhaven.web.LarkJobs") as source, patch.object(self.service.tasks, "start") as start:
             source.return_value.get_job.return_value = outside
@@ -778,6 +1156,21 @@ class JobWebServiceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.service.read_article(url="https://jobs.example/apply")
 
+    def test_agent_opens_dynamic_application_without_static_steps(self):
+        job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply", None, "", "", (), ())
+        task = ApplicationTask("test", job, job.roles, _agent_decider=self.service.tasks.agent_decider)
+        llm = Mock()
+        llm.complete_json.return_value = {"action": "wait"}
+        with patch.object(self.service, "_article_llm", return_value=llm), \
+             patch("openhaven.web.web_fetch_application_page", return_value=None), \
+             patch("openhaven.web.browser_fetch_application_page", return_value=None), \
+             patch("openhaven.web.read_article") as read:
+            parsed = self.service._parse_job_flow(task)
+            self.assertEqual(parsed["flow"]["method"], "待确认")
+            read.assert_not_called()
+            self.assertEqual(task._agent_decider(task, "prompt"), {"action": "wait"})
+            self.assertEqual(llm.complete_json.call_args.kwargs["trace_name"], "application-agent")
+
     def test_auto_apply_parses_announcement_before_application_link(self) -> None:
         job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply",
                   "https://mp.weixin.qq.com/s/notice", "", "", (), ())
@@ -825,7 +1218,7 @@ class JobWebServiceTests(unittest.TestCase):
         task = SimpleNamespace(
             job=job, task_id="a" * 32, check_cancelled=lambda: None,
             update=lambda status, message: messages.append(message),
-            pause=lambda message: messages.append(message),
+            pause=lambda message, **kwargs: messages.append((message, kwargs)),
         )
         page = {"title": "招聘公告", "content": "网上报名，请填写申请表。",
                 "links": [], "images": []}
@@ -837,7 +1230,8 @@ class JobWebServiceTests(unittest.TestCase):
         def browser_read(reader, profile):
             self.assertEqual(reader.url, job.announcement_url)
             self.assertIn("-applications", str(profile))
-            reader.pause("请完成微信验证，然后点“继续读取”")
+            reader.update("running", "公众号页面加载超时，10 秒后重试（1/2）")
+            reader.pause("请完成微信验证，检测到正文后自动继续读取。", resume_when=lambda: True)
             return page
 
         with patch.object(self.service, "_article_llm", return_value=llm), \
@@ -846,7 +1240,10 @@ class JobWebServiceTests(unittest.TestCase):
                 patch("openhaven.web.web_fetch_application_page") as application:
             parsed = self.service._parse_job_flow(task)
         self.assertEqual(parsed["source_type"], "announcement")
-        self.assertTrue(any("继续自动投递" in message for message in messages))
+        self.assertIn("公众号页面加载超时，10 秒后重试（1/2）", messages)
+        _, options = next(item for item in messages if isinstance(item, tuple))
+        self.assertEqual(options["step"], "article")
+        self.assertTrue(options["resume_when"]())
         browser.assert_called_once()
         application.assert_not_called()
 

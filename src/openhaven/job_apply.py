@@ -4,13 +4,14 @@ import json
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 from .lark_jobs import Job
 from .llm import ModelError
+from .form_autofill import fill_known_fields
+from .resume_fields import resume_values
 from .resume_check import UNVERIFIED_RESUME
 from .resume_upload import attach_reviewed_resume
 from .role_selection import NoSuitableRole, match_role, role_options
@@ -72,7 +73,7 @@ def _select_configured_role(selector: Any, requested: str, saved: Sequence[str],
             options = selector.locator('option:not([value=""])')
         else:
             exact = selector.get_by_text(requested, exact=True)
-            if exact.count() == 1 and exact.is_visible():
+            if rank is None and exact.count() == 1 and exact.is_visible():
                 exact.click()
                 return requested
             options = selector.locator('a:visible, button:visible, [role=option]:visible, '
@@ -95,7 +96,7 @@ def _select_configured_role(selector: Any, requested: str, saved: Sequence[str],
         message = f"未能自动匹配“{requested}”岗位。请在招聘页面确认可选岗位"
         if pause is None:
             raise ValueError(message)
-        pause(message + "后点继续")
+        pause(message + "。请在岗位选择框中选定一个岗位，核对无误后点“我已完成，继续自动投递”。")
         if native:
             chosen = selector.evaluate("element => element.value && element.selectedOptions[0]?.label")
             if chosen and not chosen.startswith("请"):
@@ -148,6 +149,7 @@ def apply_job(
     saved_roles: Sequence[str] = (),
     on_role_selected: Callable[[str], None] | None = None,
     prepare_resume: Callable[..., dict[str, Any]] | None = None,
+    agent=None,
 ) -> dict[str, str]:
     if not job.application_url:
         raise ValueError("此记录没有可用的投递链接")
@@ -162,10 +164,10 @@ def apply_job(
     missing = [key for key in site.fields.values() if not str(values.get(key, "")).strip()]
     if missing:
         raise ValueError(f"缺少表单数据：{', '.join(sorted(set(missing)))}")
-    application_id = f"{job.record_id}:{role}"
-    for record in state.list_applications():
-        if record.application_id == application_id and record.status == "已投递":
-            return {"status": "already_submitted", "company": job.company, "role": role}
+    requested_role = role
+    initial_status = state.application_status(job.record_id, role)
+    if initial_status == "已投递":
+        return {"status": "already_submitted", "company": job.company, "role": role}
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
@@ -187,26 +189,46 @@ def apply_job(
                     input("请在浏览器完成登录并进入投递页面，然后按回车继续：")
                 except EOFError as exc:
                     raise RuntimeError("--pause-for-login 需要交互终端") from exc
-            page.locator(site.role_selector or site.submit_selector).wait_for(
-                state="attached", timeout=120000
-            )
+            if agent and initial_status != "提交中":
+                _check_host(page.url, site.hosts)
+                if not agent.delegate(page, "configured_form", "使用站点配置核对岗位、填写表单并准备简历"):
+                    raise ValueError("站点报名入口已变化")
+            if initial_status != "提交中" or site.role_selector:
+                page.locator(site.role_selector or site.submit_selector).wait_for(
+                    state="attached", timeout=120000
+                )
             _check_host(page.url, site.hosts)
             if site.role_selector:
                 role = _select_configured_role(page.locator(site.role_selector), role,
                                                saved_roles, rank_roles, pause_for_upload)
                 _check_host(page.url, site.hosts)
-                application_id = f"{job.record_id}:{role}"
-                if any(item.application_id.startswith(f"{job.record_id}:") and item.role == role
-                       and item.status == "已投递" for item in state.list_applications()):
-                    return {"status": "already_submitted", "company": job.company, "role": role}
                 values["role"] = role
             if on_role_selected:
                 on_role_selected(role)
+            status = state.application_status(job.record_id, role)
+            record = ApplicationRecord.submission(job, role, requested_role)
+            if status == "已投递":
+                return {"status": "already_submitted", "company": job.company, "role": role}
+            if status == "提交中":
+                if site.job_specific_link and not site.role_selector and page.url == job.application_url:
+                    success = page.locator(site.success_selector)
+                    if success.is_visible():
+                        state.upsert_application(record)
+                        return {"status": "submitted", "company": job.company, "role": role}
+                return {"status": "unverified", "detail": "上次提交结果待核实，已阻止重复投递"}
+            if not site.role_selector and rank_roles:
+                context = ("\n".join(page.locator(site.job_description_selector).all_inner_texts()).strip()
+                           if site.job_description_selector else job.company)
+                match_role([{"title": role, "context": context}], role, rank=rank_roles)
+                if check_cancelled:
+                    check_cancelled()
             for selector, key in site.fields.items():
                 field = page.locator(selector)
                 if field.count() != 1:
                     raise RuntimeError(f"表单字段不唯一或不存在：{selector}")
                 field.fill(str(values[key]))
+            if prepare_resume and contact.get("resume_text"):
+                fill_known_fields(page, contact, resume_values(contact, role))
             file_input = page.locator(site.file_selector or "input[type=file]")
             verify_resume = None
             role_identity = _configured_role_identity(page, site, role)
@@ -233,7 +255,13 @@ def apply_job(
                                                        uploaded_items=uploaded_items, before_upload=verify_role)
             elif file_input.count():
                 if pause_for_upload:
-                    pause_for_upload("请在招聘网站手动上传 PDF 版简历及所需附件，完成后点继续")
+                    if site.file_success_selector:
+                        uploaded = page.locator(site.file_success_selector)
+                        pause_for_upload("请在 Chrome 的报名表上传 PDF 简历及所需附件，检测到上传成功后会自动继续。请勿手动提交。",
+                                         step="upload", resume_when=lambda: page.url == form_url and uploaded.count() == 1
+                                         and uploaded.is_visible() and file_input.evaluate("el => el.files.length === 1"))
+                    else:
+                        pause_for_upload("请在 Chrome 的报名表上传 PDF 简历及所需附件，确认文件名及上传状态后点“我已完成，继续自动投递”。")
                 else:
                     try:
                         input("请在招聘网站手动上传 PDF 版简历及所需附件，完成后按回车继续：")
@@ -246,9 +274,14 @@ def apply_job(
                 raise RuntimeError("提交前已出现成功提示，请检查 success_selector")
             if check_cancelled:
                 check_cancelled()
+            if agent:
+                agent.selected = role
+                if not agent.delegate(page, "submit", "复核已配置的岗位和简历后提交一次"):
+                    raise ValueError(UNVERIFIED_RESUME)
             if verify_resume is not None:
                 verify_resume()
             verify_role()
+            state.begin_submission(record)
             submit.click()
             try:
                 page.locator(site.success_selector).wait_for(state="visible", timeout=15000)
@@ -262,14 +295,5 @@ def apply_job(
         finally:
             browser.close()
 
-    state.upsert_application(ApplicationRecord(
-        application_id=application_id,
-        company=job.company,
-        role=role,
-        jd_link=job.announcement_url,
-        applied_at=date.today().isoformat(),
-        match_score=None,
-        role_type="",
-        status="已投递",
-    ))
+    state.upsert_application(record)
     return {"status": "submitted", "company": job.company, "role": role}

@@ -1,4 +1,5 @@
 <script setup>
+import { loginPrompts, resumeLabel } from './taskLabels.js'
 import { onMounted, onUnmounted, ref } from 'vue'
 import { Bell, House, List, Setting } from '@element-plus/icons-vue'
 
@@ -26,7 +27,10 @@ async function taskAction(task, action) {
   busyId.value = task.task_id
   error.value = ''
   try {
-    const response = await fetch(`/api/applications/${task.task_id}/${action}`, { method: 'POST' })
+    const response = await fetch(`/api/applications/${task.task_id}/${action}`, {
+      method: 'POST',
+      headers: task.recovery_id ? { 'X-Recovery-Id': task.recovery_id } : {},
+    })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '操作失败')
     pending.value = pending.value.filter((item) => item.task_id !== task.task_id)
@@ -45,7 +49,10 @@ async function markSubmitted(task) {
     const response = await fetch('/api/applications/mark-submitted', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ record_id: task.record_id, role: task.role }),
+      body: JSON.stringify({
+        record_id: task.record_id, role: task.role,
+        task_id: task.task_id, recovery_id: task.recovery_id,
+      }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '状态保存失败')
@@ -93,10 +100,11 @@ onUnmounted(() => clearInterval(refreshTimer))
         <p v-if="loading" class="jobs-note">正在读取任务…</p>
         <p v-else-if="!pending.length && !error" class="pending-empty">当前没有待处理的投递任务。</p>
         <article v-for="task in pending" :key="task.task_id" class="pending-card">
-          <div class="pending-card-heading"><div><strong>{{ task.company }}</strong><span>{{ task.opened_role || task.role }}</span></div><span class="pending-badge">待用户操作</span></div>
+          <div class="pending-card-heading"><div><strong>{{ task.company }}</strong><span>{{ task.opened_role || task.role }}</span></div><span class="pending-badge">{{ task.wait_title || loginPrompts[task.current_step] || '待用户操作' }}</span></div>
           <p>{{ task.message }}</p>
           <div class="pending-card-actions">
-            <el-button v-if="!['document_link', 'wechat_login'].includes(task.current_step)" type="primary" :loading="busyId === task.task_id" :disabled="!!busyId" @click="taskAction(task, 'resume')">{{ task.current_step === 'recovery_check' ? '已确认未投递，继续自动投递' : '我已完成，继续自动投递' }}</el-button>
+            <span v-if="task.auto_resume" class="jobs-note" role="status">正在检测，完成后自动继续</span>
+            <el-button v-if="!['document_link', 'wechat_login'].includes(task.current_step)" :type="task.auto_resume ? 'default' : 'primary'" :loading="busyId === task.task_id" :disabled="!!busyId" @click="taskAction(task, 'resume')">{{ resumeLabel(task.current_step) }}</el-button>
             <el-button v-if="task.current_step === 'recovery_check'" :disabled="!!busyId" @click="markSubmitted(task)">已提交，记录结果</el-button>
             <el-button :disabled="!!busyId" @click="taskAction(task, 'cancel')">取消任务</el-button>
             <a :href="jobHref(task)">查看岗位详情 →</a>

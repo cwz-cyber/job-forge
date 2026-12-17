@@ -11,14 +11,26 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from openhaven.job_apply import SiteConfig, apply_job  # noqa: E402
-from openhaven.lark_jobs import Job, LarkJobs  # noqa: E402
+from openhaven.job_apply import SiteConfig, _select_configured_role, apply_job  # noqa: E402
+from openhaven.lark_jobs import Job, LarkJobs, application_entry, same_http_origin  # noqa: E402
 from openhaven.resume_check import REQUIRED_CHECKS  # noqa: E402
 from openhaven.resume_upload import attach_reviewed_resume  # noqa: E402
+from openhaven.role_selection import NoSuitableRole  # noqa: E402
 from openhaven.storage import ApplicationRecord, JsonStateStore  # noqa: E402
 
 
 class LarkJobTests(unittest.TestCase):
+    def test_http_application_is_scoped_to_the_listed_host_and_port(self) -> None:
+        url = "http://jobs.example:8090/jtzp_web/login"
+        self.assertEqual(application_entry(url), url)
+        self.assertTrue(same_http_origin("http://jobs.example:8090/apply", url))
+        for other in ("http://jobs.example/apply", "http://jobs.example:8080/apply",
+                      "http://other.example:8090/apply", "https://jobs.example:8090/apply"):
+            self.assertFalse(same_http_origin(url, other))
+        for invalid in ("file:///tmp/job", "http://localhost:8090", "http://127.0.0.1:8090",
+                        "http://192.168.1.1", "http://jobs.example:bad", "http://user@jobs.example"):
+            self.assertIsNone(application_entry(invalid))
+
     def test_get_jobs_reads_multiple_record_ids(self) -> None:
         calls = []
 
@@ -145,6 +157,22 @@ class LarkJobTests(unittest.TestCase):
             }), encoding="utf-8")
             self.assertEqual(SiteConfig.from_file(path).file_selector, "")
 
+    def test_pending_result_is_reconciled_without_another_upload_or_click(self) -> None:
+        job = Job("rec", "公司", "工程师", "https://jobs.example/apply", None, "", "", (), ())
+        site = SiteConfig(("jobs.example",), "#file", {}, "#submit", "#ok", job_specific_link=True)
+        with tempfile.TemporaryDirectory() as directory, patch("playwright.sync_api.sync_playwright") as start:
+            state = JsonStateStore(Path(directory) / "state.json")
+            state.begin_submission(ApplicationRecord.submission(job, job.roles, job.roles))
+            page = Mock(url=job.application_url)
+            start.return_value.__enter__.return_value.chromium.launch_persistent_context.return_value.pages = [page]
+            prepare = Mock()
+            for visible, expected in ((False, "unverified"), (True, "submitted"), (True, "already_submitted")):
+                page.locator.return_value.is_visible.return_value = visible
+                result = apply_job(job, job.roles, {}, site, state, directory, prepare_resume=prepare)
+                self.assertEqual(result["status"], expected)
+            prepare.assert_not_called()
+            page.locator.return_value.click.assert_not_called()
+
     def test_records_submission_only_after_success_marker(self) -> None:
         events = []
 
@@ -220,6 +248,37 @@ class LarkJobTests(unittest.TestCase):
             self.assertEqual(state.list_applications()[0].status, "已投递")
         self.assertEqual([event[0] for event in events],
                          ["fill", "pause", "click", "success"])
+
+    def test_configured_options_rank_all_instead_of_clicking_exact_title(self):
+        selector = Mock()
+        selector.count.return_value = 1
+        selector.evaluate.return_value = "DIV"
+        options = [Mock(), Mock()]
+        for item, title in zip(options, ["工程师", "数据分析师"]):
+            item.inner_text.return_value = title
+        selector.locator.return_value.count.return_value = len(options)
+        selector.locator.return_value.nth.side_effect = options.__getitem__
+        selector.get_by_text.return_value.count.return_value = 1
+        rank = Mock(return_value={"index": 1})
+        self.assertEqual(_select_configured_role(selector, "工程师", [], rank, None), "数据分析师")
+        self.assertEqual(len(rank.call_args.args[0]), 2)
+        selector.get_by_text.return_value.click.assert_not_called()
+        options[1].click.assert_called_once()
+
+    def test_fixed_role_hard_conflict_stops_before_fill(self):
+        job = Job("r1", "示例", "工程师", "https://jobs.example/apply", None, "", "", (), ())
+        site = SiteConfig(("jobs.example",), "#resume", {"#role": "role"}, "#submit", ".success",
+                          job_description_selector="#jd")
+        with tempfile.TemporaryDirectory() as folder, patch("playwright.sync_api.sync_playwright") as start:
+            page = Mock(url=job.application_url)
+            page.locator.return_value.all_inner_texts.return_value = ["仅限博士"]
+            start.return_value.__enter__.return_value.chromium.launch_persistent_context.return_value.pages = [page]
+            rank = Mock(side_effect=NoSuitableRole("仅限博士"))
+            with self.assertRaises(NoSuitableRole):
+                apply_job(job, job.roles, {}, site, JsonStateStore(Path(folder) / "state.json"), folder, rank_roles=rank)
+            rank.assert_called_once_with([{"title": "工程师", "context": "仅限博士"}])
+            page.locator.return_value.fill.assert_not_called()
+            page.locator.return_value.click.assert_not_called()
 
     def test_configured_role_is_verified_before_upload_and_submit(self) -> None:
         job = Job("rec123", "示例公司", "工程师", "https://jobs.example/apply", None, "", "", (), ())

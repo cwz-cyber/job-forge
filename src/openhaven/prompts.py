@@ -8,8 +8,9 @@ from .models import AgentRequest, CandidateProfile, Evidence
 from .prompt_config import (
     APPLICATION_FLOW_INPUT_LABELS, APPLICATION_FLOW_SCHEMA, APPLICATION_FLOW_SYSTEM, BASE_RULES,
     IMAGE_OCR_SCHEMA, IMAGE_OCR_SYSTEM, IMAGE_OCR_USER,
-    RESPONSE_SCHEMA, ROLE_SELECTION_INPUT_LABELS, ROLE_SELECTION_SCHEMA, ROLE_SELECTION_SYSTEM,
-    ROLE_SHORTLIST_SCHEMA, ROLE_SHORTLIST_SYSTEM,
+    RESPONSE_SCHEMA, ROLE_SELECTION_INPUT_LABELS,
+    ROLE_SELECTION_SCHEMA, ROLE_SELECTION_SYSTEM,
+    ROLE_DETAIL_SHORTLIST_RULES, ROLE_SHORTLIST_SCHEMA, ROLE_SHORTLIST_SYSTEM,
     RESUME_OPTIMIZE_REPAIR, RESUME_OPTIMIZE_SCHEMA, RESUME_OPTIMIZE_SYSTEM, STYLE_RULES, WORKFLOW_RULES,
 )
 
@@ -73,28 +74,38 @@ def build_prompt_package(
 
 def build_role_selection_prompt(
     plan: str, education: dict[str, str], candidates: list[dict[str, str]], requested_role: str = "",
-    *, shortlist: bool = False,
+    *, shortlist: bool = False, recruitment_notice: str | None = None,
 ) -> PromptPackage:
+    if shortlist:
+        system = ROLE_SHORTLIST_SYSTEM + (ROLE_DETAIL_SHORTLIST_RULES if requested_role else "")
+        schema = ROLE_SHORTLIST_SCHEMA
+    else:
+        system, schema = ROLE_SELECTION_SYSTEM, ROLE_SELECTION_SCHEMA
     return PromptPackage(
-        system=ROLE_SHORTLIST_SYSTEM if shortlist else ROLE_SELECTION_SYSTEM,
+        system=system,
         user=json.dumps({
             ROLE_SELECTION_INPUT_LABELS["target"]: requested_role,
             ROLE_SELECTION_INPUT_LABELS["plan"]: plan[:12000],
             ROLE_SELECTION_INPUT_LABELS["education"]: education,
+            **({"招聘公告": recruitment_notice} if recruitment_notice is not None else {}),
             ROLE_SELECTION_INPUT_LABELS["candidates"]: [
                 {"index": i, "title": item["title"],
-                 **({} if shortlist else {"context": item["context"][:2400]})}
+                 **({} if shortlist else {"context": (item.get("context") or item["title"])[:2400]})}
                 for i, item in enumerate(candidates)
             ],
         }, ensure_ascii=False),
-        schema_hint=ROLE_SHORTLIST_SCHEMA if shortlist else ROLE_SELECTION_SCHEMA,
+        schema_hint=schema,
     )
 
 
 def build_resume_optimization_prompt(resume_text: str, role: str, jd_text: str,
-                                     error: str = "", *, rebuild_context: dict[str, Any] | None = None) -> PromptPackage:
+                                     error: str = "", *, requirements: tuple[str, ...] = (),
+                                     rebuild_context: dict[str, Any] | None = None) -> PromptPackage:
     system = RESUME_OPTIMIZE_SYSTEM
     inputs: dict[str, Any] = {"基本简历": resume_text, "目标岗位": role, "岗位描述": jd_text}
+    if requirements:
+        system += "\n逐项对照核验要求，从基本简历中选择真实经历作为证据，不得编造缺失的经历或资格。只有专业或学历要求时，如实保留所学专业、学位与相关项目，不推测职责。"
+        inputs["核验要求"] = requirements
     if rebuild_context is not None:
         system += ("\n局部返修未能生成有效改动。根据返修资料，从基本简历重新筛选岗位证据并生成完整版本。"
                    "先为未覆盖的岗位要求寻找原文，再决定更换项目、调整顺序或重写项目中的具体职责和成果。"

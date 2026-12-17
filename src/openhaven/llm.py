@@ -170,18 +170,24 @@ class OpenAICompatibleClient:
                 raise ModelError("模型拒绝生成内容，或输出被服务端过滤")
             if finish_reason == "length":
                 raise ModelResponseError("模型输出达到长度上限，JSON 被截断。请压缩次要细节后完整返回")
-            if isinstance(content, dict):
-                return content
             if isinstance(content, list):
                 content = "".join(part["text"] for part in content if isinstance(part, dict)
                                   and part.get("type") in ("text", "output_text")
                                   and isinstance(part.get("text"), str))
-            if not isinstance(content, str) or not content.strip():
-                raise ModelResponseError("模型没有返回可用的文本内容")
-            try:
-                return _parse_json_text(content)
-            except json.JSONDecodeError as exc:
-                raise ModelResponseError("模型正文没有返回完整、有效的 JSON 对象") from exc
+            if isinstance(content, dict):
+                result = content
+            else:
+                if not isinstance(content, str) or not content.strip():
+                    raise ModelResponseError("模型没有返回可用的文本内容")
+                try:
+                    result = _parse_json_text(content)
+                except json.JSONDecodeError as exc:
+                    raise ModelResponseError("模型正文没有返回完整、有效的 JSON 对象") from exc
+            if generation is not None and trace_name == "extract-resume-requirements":
+                scope = result.get("scope")
+                if scope in ("job", "education", "insufficient"):
+                    generation.update(metadata={"scope": scope})
+            return result
 
 
 class ScriptedLLM:

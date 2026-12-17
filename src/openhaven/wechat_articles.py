@@ -29,6 +29,8 @@ OCR_BATCH_SIZE = 2
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 MAX_INLINE_IMAGE_CHARS = 2 * 1024 * 1024
 WECHAT_IMAGE_HOSTS = {"mmbiz.qpic.cn", "mmecoa.qpic.cn"}
+WECHAT_LOAD_RETRIES = 2
+WECHAT_RETRY_SECONDS = 10
 
 
 class ArticleCancelled(Exception):
@@ -500,14 +502,19 @@ class ArticleReadTask:
             if self._cancelled:
                 raise ArticleCancelled
 
-    def pause(self, message: str) -> None:
+    def pause(self, message: str, *, resume_when=None) -> None:
         with self._lock:
             if self._cancelled:
                 raise ArticleCancelled
             self._resume.clear()
             self.status, self.message = "waiting_user", message
             self._save_locked()
-        self._resume.wait()
+        if resume_when is None:
+            self._resume.wait()
+        else:
+            while not self._resume.wait(1):
+                if resume_when():
+                    break
         self.check_cancelled()
         self.update("running", "正在继续读取页面")
 
@@ -538,6 +545,64 @@ def read_article(task: ArticleReadTask, browser_profile: str | Path) -> dict[str
     except ImportError as exc:
         raise RuntimeError("请先安装 Playwright：pip install -e '.[apply]'") from exc
 
+    is_wechat = urlparse(task.url).hostname == "mp.weixin.qq.com"
+
+    def needs_verification(page) -> bool:
+        if "wappoc_appmsgcaptcha" in page.url:
+            return True
+        try:
+            text = page.locator("body").inner_text(timeout=1000)
+        except PlaywrightTimeoutError:
+            return False
+        return any(word in text for word in ("环境异常", "完成验证", "扫码登录", "请先登录"))
+
+    def gated(page, content):
+        return page.locator("input[type=password]:visible").count() or (
+            len(content) < 300 and any(word in content for word in ("登录", "验证码", "扫码", "身份验证"))
+            and not any(word in content for word in ("招聘岗位", "职位详情", "立即申请")))
+
+    def readable():
+        from playwright.sync_api import Error as PlaywrightError
+        if not browser.pages:
+            raise RuntimeError("读取窗口已关闭，请重新打开任务")
+        current = browser.pages[-1]
+        try:
+            current.wait_for_timeout(1)
+            parsed = urlparse(current.url)
+            if is_wechat:
+                article = current.locator("#js_content")
+                return (parsed.hostname == "mp.weixin.qq.com" and (parsed.path == "/s" or parsed.path.startswith("/s/"))
+                        and article.count() == 1 and article.is_visible()
+                        and (article.inner_text(timeout=1000).strip() or article.locator("img").count()))
+            if parsed[:2] != urlparse(task.url)[:2]:
+                return False
+            text = current.locator("body").inner_text(timeout=1000).strip()
+            return bool(text and not gated(current, text))
+        except PlaywrightError:
+            return False
+
+    def open_page(page) -> None:
+        for attempt in range(WECHAT_LOAD_RETRIES + 1):
+            task.check_cancelled()
+            try:
+                page.goto(task.url, wait_until="domcontentloaded", timeout=30000)
+                return
+            except PlaywrightTimeoutError:
+                if not is_wechat:
+                    raise
+            article = page.locator("#js_content")
+            if article.is_visible() or needs_verification(page):
+                return
+            if attempt == WECHAT_LOAD_RETRIES:
+                task.pause("公众号页面多次加载超时。请在 Chrome 中刷新原招聘公告，若出现验证请先完成验证。检测到正文后会自动继续读取。", resume_when=readable)
+                return
+            task.update("running", f"公众号页面加载超时，{WECHAT_RETRY_SECONDS} 秒后重试（{attempt + 1}/{WECHAT_LOAD_RETRIES}）")
+            for _ in range(WECHAT_RETRY_SECONDS):
+                task.check_cancelled()
+                page.wait_for_timeout(1000)
+            if article.is_visible() or needs_verification(page):
+                return
+
     profile = Path(browser_profile).expanduser().resolve()
     profile.mkdir(parents=True, exist_ok=True)
     with sync_playwright() as playwright:
@@ -546,13 +611,7 @@ def read_article(task: ArticleReadTask, browser_profile: str | Path) -> dict[str
         )
         try:
             page = browser.new_page()
-            is_wechat = urlparse(task.url).hostname == "mp.weixin.qq.com"
-            try:
-                page.goto(task.url, wait_until="domcontentloaded", timeout=30000)
-            except PlaywrightTimeoutError:
-                if not is_wechat:
-                    raise
-                task.pause("公众号页面加载超时；请在已打开的浏览器完成验证并打开公告正文，然后点“继续读取”")
+            open_page(page)
             for _ in range(10):
                 task.check_cancelled()
                 page = browser.pages[-1]
@@ -569,11 +628,8 @@ def read_article(task: ArticleReadTask, browser_profile: str | Path) -> dict[str
                         "nodes => nodes.map(img => img.currentSrc || img.src || img.getAttribute('data-src')).filter(Boolean)"
                     )
                     links = [link for link in links if urlparse(link["url"]).scheme == "https"][:99]
-                    if (page.locator("input[type=password]:visible").count()
-                            or (len(content) < 300 and any(
-                                word in content for word in ("登录", "验证码", "扫码", "身份验证")
-                            ) and not any(word in content for word in ("招聘岗位", "职位详情", "立即申请")))):
-                        task.pause("请在已打开的投递页面完成登录或验证，然后点“继续读取”")
+                    if gated(page, content):
+                        task.pause("请在 Chrome 的招聘页面完成登录或验证码，进入岗位详情。检测到页面内容后会自动继续读取。", resume_when=readable)
                         continue
                     if content or links or images:
                         return {
@@ -581,7 +637,7 @@ def read_article(task: ArticleReadTask, browser_profile: str | Path) -> dict[str
                             "links": [{"text": "岗位投递链接", "url": task.url}, *links],
                             "images": [image for image in images if _displayable_image(image)][:100],
                         }
-                    task.pause("请在已打开的投递页面完成登录或验证，然后点“继续读取”")
+                    task.pause("投递页面为空。请在 Chrome 刷新原投递页面，检测到内容后会自动继续读取。", resume_when=readable)
                     continue
                 article = page.locator("#js_content")
                 try:
@@ -609,13 +665,11 @@ def read_article(task: ArticleReadTask, browser_profile: str | Path) -> dict[str
                             "links": [link for link in links if urlparse(link["url"]).scheme in {"http", "https"}][:100],
                             "images": images,
                         }
-                text = body.inner_text(timeout=10000) if body.count() else ""
-                if ("wappoc_appmsgcaptcha" in page.url or
-                        any(word in text for word in ("环境异常", "完成验证", "扫码登录", "请先登录"))):
-                    task.pause("请在已打开的微信文章浏览器窗口完成扫码或页面验证，然后点“继续读取”")
+                if needs_verification(page):
+                    task.pause("请在 Chrome 的微信公告窗口完成扫码或页面验证，停在公告正文页。检测到正文后会自动继续读取。", resume_when=readable)
                     page = browser.pages[-1]
                     if page.locator("#js_content").count() != 1:
-                        page.goto(task.url, wait_until="domcontentloaded", timeout=30000)
+                        open_page(page)
                     continue
                 raise RuntimeError("未识别到公众号文章正文，请确认链接可在浏览器中打开")
             raise RuntimeError("验证后仍未读取到文章正文，请提供截图或 PDF")

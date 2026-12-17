@@ -55,7 +55,7 @@ class ResumeTests(unittest.TestCase):
         jd = "熟悉 Python。护士执业证。"
         resume = {"role": "护士", "sections": [{"title": "核心技能", "bullets": ["熟悉 Python"]}]}
         model = ScriptedLLM([
-            {"requirements": ["熟悉 Python", "护士执业证"]},
+            {"scope": "job", "requirements": ["熟悉 Python", "护士执业证"]},
             {"requirements": [{"requirement": "熟悉 Python", "evidence": "熟悉 Python"}], "typos": []},
         ])
         layout = ({"status": "pass", "message": "通过"},) * 3
@@ -63,6 +63,84 @@ class ResumeTests(unittest.TestCase):
             report = check_resume(resume, jd, model, pdf=b"%PDF-fixture", task_id="apply-test")
         self.assertEqual(report["checks"]["match"]["gaps"], ["护士执业证"])
         self.assertEqual(json.loads(model.prompts[0].user), {"岗位描述": jd})
+
+    def test_education_only_review_cannot_skip_or_lower_degree_requirement(self) -> None:
+        layout = ({"status": "pass", "message": "通过"},) * 3
+        for jd in ("专业要求：软件工程。学历要求：硕士及以上", "专业：软件工程，学历：硕士及以上",
+                   "专业要求：软件工程，硕士及以上"):
+            for degree, quote, expected in (("本科", None, "warning"), ("本科", "本科", "warning"),
+                                            ("本科", "软件工程", "warning"), ("硕士", "硕士", "pass"),
+                                            ("博士", "博士", "pass")):
+                source = f"示例大学｜{degree} 软件工程｜2020-2024"
+                resume = {"role": "工程师", "sections": [{"title": "教育背景", "bullets": [source]}]}
+                matches = [{"requirement": "软件工程", "evidence": "软件工程"}]
+                if quote:
+                    matches.append({"requirement": "硕士及以上", "evidence": quote})
+                model = ScriptedLLM([{"scope": "education", "requirements": ["软件工程"]},
+                                     {"requirements": matches, "typos": []}])
+                with self.subTest(jd=jd, quote=quote), patch("openhaven.resume_check.check_resume_layout", return_value=layout):
+                    result = check_resume(resume, jd, model, pdf=None, task_id="test", source=source)
+                    self.assertEqual(json.loads(model.prompts[1].user)["复查要求"], ["软件工程", "硕士及以上"])
+                    self.assertEqual(result["checks"]["match"]["status"], expected)
+                    if expected == "warning":
+                        self.assertEqual(result["checks"]["match"]["gaps"], ["硕士及以上"])
+
+    def test_major_check_needs_real_education_evidence_not_project_keywords(self) -> None:
+        requirement = "计算机科学与技术、软件工程"
+        layout = ({"status": "pass", "message": "通过"},) * 3
+        for degree, source, expected in (("软件工程", "本科 软件工程", "pass"),
+                                          ("机械", "本科 机械，项目：软件工程", "warning"),
+                                          ("软件工程", "本科 机械", "warning"),
+                                          ("软件工程", "本科 机械，项目：软件工程", "warning"),
+                                          ("软件工程", "教育背景：本科 机械\n技能：软件工程", "warning"),
+                                          ("软件工程", "教育背景\n本科 机械\n项目经验\n使用软件工程方法", "warning")):
+            resume = {"role": "工程师", "sections": [
+                {"title": "教育背景", "bullets": [degree]}, {"title": "项目经验", "bullets": ["软件工程"]}]}
+            model = ScriptedLLM([{"requirements": [{"requirement": requirement, "evidence": "软件工程"}], "typos": []}])
+            with self.subTest(source=source), patch("openhaven.resume_check.check_resume_layout", return_value=layout):
+                report = check_resume(resume, requirement, model, pdf=b"%PDF-fixture", required=(requirement,),
+                                      education_required=(requirement,), source=source)
+                self.assertEqual(report["checks"]["match"]["status"], expected)
+
+    def test_competition_name_does_not_prove_a_major(self) -> None:
+        resume = {"role": "工程师", "sections": [
+            {"title": "教育背景", "bullets": ["示例大学｜本科 软件工程｜2020-2024"]}]}
+        layout = ({"status": "pass", "message": "通过"},) * 3
+        for source, expected in (
+            ("教育背景\n示例大学 本科 机械工程\n• 参加软件工程竞赛，获二等奖。", "warning"),
+            ("示例大学 本科 机械工程，软件工程大赛二等奖", "warning"),
+            ("教育背景\n本科阶段参加软件工程比赛", "warning"),
+            ("示例大学｜本科 软件工程｜2020-2024\n• 编程大赛一等奖", "pass"),
+            ("示例大学\n学历：本科\n所学专业：软件工程", "pass"),
+            ("示例大学，本科，软件工程，2020-2024", "pass"),
+            ("教育背景\n示例大学\n本科\n软件工程\n2020-2024", "pass"),
+            ("示例大学｜本科 软件工程（研究方向：分布式系统）｜2020-2024", "pass"),
+            ("示例大学｜本科 机械工程（研究方向：软件工程）｜2020-2024", "warning"),
+            ("示例大学\n本科\n主修课程：软件工程", "warning"),
+        ):
+            model = ScriptedLLM([{"requirements": [{"requirement": "软件工程", "evidence": "软件工程"}], "typos": []}])
+            with self.subTest(source=source), patch("openhaven.resume_check.check_resume_layout", return_value=layout):
+                report = check_resume(resume, "专业要求：软件工程", model, pdf=None, required=("软件工程",),
+                                      education_required=("软件工程",), source=source)
+                self.assertEqual(report["checks"]["match"]["status"], expected)
+
+    def test_mixed_job_checks_education_separately_from_project_duties(self) -> None:
+        jd = "专业要求：软件工程，负责系统交付"
+        project = "软件工程，负责系统交付"
+        for major, expected in (("机械工程", "warning"), ("软件工程", "pass")):
+            degree = f"示例大学｜本科 {major}｜2020-2024"
+            resume = {"role": "工程师", "sections": [
+                {"title": "教育背景", "bullets": [degree]}, {"title": "项目经验", "bullets": [project]}]}
+            model = ScriptedLLM([
+                {"scope": "job", "requirements": ["软件工程", "负责系统交付"], "education_requirements": ["软件工程"]},
+                {"requirements": [{"requirement": item, "evidence": item} for item in ("软件工程", "负责系统交付")],
+                 "typos": []},
+            ])
+            layout = ({"status": "pass", "message": "通过"},) * 3
+            with self.subTest(major=major), patch("openhaven.resume_check.check_resume_layout", return_value=layout):
+                report = check_resume(resume, jd, model, pdf=None, task_id="test", source=degree + "\n项目：" + project)
+            self.assertEqual(report["checks"]["match"]["status"], expected)
+            self.assertNotIn("负责系统交付", report["checks"]["match"]["gaps"])
 
     def test_optimized_resume_filename_sanitizes_both_components(self) -> None:
         self.assertEqual(optimized_resume_filename({"name": " 张/三 ", "role": "系统运维\\开发"}, ".pdf"),

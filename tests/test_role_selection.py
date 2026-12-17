@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from openhaven.career_plan import read_career_plan  # noqa: E402
 from openhaven.llm import ScriptedLLM, ModelError  # noqa: E402
-from openhaven.role_selection import NoSuitableRole, RoleMatchUncertain, click_role_candidate, choose_role, read_role_details, shortlist_role_titles, visible_role_candidates  # noqa: E402
+from openhaven.role_selection import NoSuitableRole, match_role, click_role_candidate, choose_role, read_role_details, shortlist_role_titles, visible_role_candidates  # noqa: E402
 from openhaven.storage import JsonStateStore  # noqa: E402
 
 
@@ -57,14 +57,19 @@ class RoleSelectionTests(unittest.TestCase):
         result = choose_role(candidates, {}, ScriptedLLM([{"choice": 1}]))
         self.assertEqual(result["title"], "软件研发工程师")
         with self.assertRaisesRegex(NoSuitableRole, "缺少必需证书"):
-            choose_role(candidates, profile, ScriptedLLM([{"choice": -1, "reason": "  缺少必需证书  "}]))
-        with self.assertRaisesRegex(RoleMatchUncertain, "现有资料未列中级软考"):
-            choose_role(candidates, profile, ScriptedLLM([{"choice": -2, "reason": "现有资料未列中级软考"}]))
-        with self.assertRaisesRegex(ValueError, "岗位未展示任职要求") as missing:
             choose_role(candidates, profile, ScriptedLLM([{
-                "choice": -2, "missing_job_details": True, "reason": "岗位未展示任职要求",
+                "choice": -1, "blocked_indices": [0, 1], "reason": "  缺少必需证书  ",
             }]))
-        self.assertNotIsInstance(missing.exception, (NoSuitableRole, RoleMatchUncertain))
+        model = ScriptedLLM([
+            {"choice": -2, "missing_job_details": True, "reason": "岗位未展示任职要求"},
+            {"choice": 1, "blocked_indices": [], "reason": "职业方向相符"},
+        ])
+        result = choose_role(candidates, profile, model)
+        self.assertEqual(result["index"], 1)
+        self.assertEqual(len(model.prompts), 2)
+        self.assertIn("相对最匹配", model.prompts[0].system)
+        self.assertNotIn("missing_job_details", model.prompts[0].schema_hint["properties"])
+        self.assertNotIn("只有一次", model.prompts[0].system)
         with self.assertRaisesRegex(ValueError, "没有可识别的具体岗位"):
             choose_role([], profile, ScriptedLLM([]))
         with self.assertRaises(ModelError):
@@ -72,6 +77,28 @@ class RoleSelectionTests(unittest.TestCase):
                 "choice": 3, "reason": "方向相符", "job_evidence": "智能体平台开发",
                 "profile_evidence": "智能体平台开发",
             }]))
+
+    def test_relative_selection_rejects_only_all_blocked_and_never_guesses(self):
+        rows = [{"title": "会计", "context": "限博士"}, {"title": "工程师", "context": "校招"}]
+        partial = {"choice": -1, "blocked_indices": [0], "reason": "会计限博士"}
+        with self.assertRaisesRegex(NoSuitableRole, "均限博士"):
+            choose_role(rows, {"highest_education": "本科"}, ScriptedLLM([
+                {"choice": -1, "blocked_indices": [0, 1], "reason": "均限博士"}
+            ]), recruitment_notice="所有岗位均限博士")
+        model = ScriptedLLM([partial, {"choice": 1, "blocked_indices": [0]}])
+        self.assertEqual(choose_role(rows, {}, model, recruitment_notice="")["index"], 1)
+        for answers in ([partial, {"choice": 0}], [partial, partial], [{"choice": 1, "blocked_indices": [1]}],
+                        [{"choice": 0, "blocked_indices": [False]}], [{"choice": 2}]):
+            with self.subTest(answers=answers), self.assertRaises(ModelError):
+                choose_role(rows, {}, ScriptedLLM(answers), recruitment_notice="")
+
+    def test_rank_sees_all_options_even_with_exact_and_saved_titles(self):
+        rows = [{"title": title, "context": title} for title in ("会计", "工程师", "数字化专员")]
+        rank = MagicMock(return_value={"index": 2, "reason": "专业和方向匹配"})
+        self.assertEqual(match_role(rows, "会计", ["工程师"], rank), (rows[2], "专业和方向匹配"))
+        rank.assert_called_once_with(rows)
+        self.assertIsNone(match_role(rows + [rows[2]], "会计", rank=rank))
+        self.assertEqual(match_role(rows, "会计")[0], rows[0])
 
     def test_collects_clickable_job_titles_from_page(self) -> None:
         class Control:
@@ -112,6 +139,7 @@ class RoleSelectionTests(unittest.TestCase):
         profile = {"career_plan_text": "从事软件研发和测试", "masters_major": "计算机科学与技术"}
         model = ScriptedLLM([{"choices": [1, 2]}])
         self.assertEqual(shortlist_role_titles(titles, profile, model, requested_role="计算机软件类"), [1, 2])
+        self.assertIn("技术储备岗", model.prompts[0].system)
         prompt = json.loads(model.prompts[0].user)
         self.assertEqual(prompt["候选岗位"], [{"index": i, "title": title} for i, title in enumerate(titles)])
         self.assertEqual(prompt["职业规划"], profile["career_plan_text"])

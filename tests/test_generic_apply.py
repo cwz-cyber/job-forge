@@ -13,15 +13,43 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from openhaven.generic_apply import (  # noqa: E402
     HOTJOB_DELIVERY_MISMATCH, _HotjobDeliveryCheck, _active_page, _opened_role, _prepare_hotjob_resume, _recent_form_visit, _restore_tupu_draft,
-    _try_saved_login, run_generic,
+    _match_list_role, _submit_http_form, _try_saved_login, run_generic,
 )
 from openhaven.lark_jobs import Job  # noqa: E402
 from openhaven.llm import ModelError  # noqa: E402
-from openhaven.role_selection import NoSuitableRole, RoleMatchUncertain  # noqa: E402
+from openhaven.role_selection import NoSuitableRole  # noqa: E402
 from openhaven.storage import JsonStateStore  # noqa: E402
 
 
 class GenericApplyTests(unittest.TestCase):
+    def test_http_form_stops_when_submit_target_or_verified_attachment_changes(self) -> None:
+        page = Mock(url="http://jobs.example:8090/form")
+        task = Mock()
+        task.job.application_url = "http://jobs.example:8090/login"
+        state = Mock()
+        form = page.locator.return_value
+        form.count.return_value = 1
+        field = form.locator.return_value
+        field.count.return_value = 1
+        submit = form.get_by_role.return_value
+        submit.count.return_value = 1
+        submit.evaluate.return_value = False
+        with self.assertRaisesRegex(ValueError, "提交地址"):
+            _submit_http_form(page, task, "工程师", {}, state, Mock(), None)
+        task.prepare_application_resume.assert_not_called()
+        submit.evaluate.return_value = True
+        with patch("openhaven.generic_apply._form_role_selector") as selector, \
+                patch("openhaven.generic_apply._success", return_value=False), \
+                patch("openhaven.generic_apply.fill_known_fields"), \
+                patch("openhaven.generic_apply._missing_required", return_value=[]), \
+                patch("openhaven.generic_apply.attach_reviewed_resume") as attach:
+            selector.return_value.evaluate.return_value = "工程师"
+            attach.return_value.side_effect = ValueError("简历已被替换")
+            with self.assertRaisesRegex(ValueError, "简历已被替换"):
+                _submit_http_form(page, task, "工程师", {}, state, Mock(), None)
+        state.begin_submission.assert_not_called()
+        submit.click.assert_not_called()
+
     def test_hotjob_direct_editor_imports_reviewed_file_before_saving(self) -> None:
         detail_url = "https://fixture.hotjob.cn/tenant/pb/posDetail.html?postId=target"
         detail = Mock(url=detail_url)
@@ -66,6 +94,75 @@ class GenericApplyTests(unittest.TestCase):
                 _prepare_hotjob_resume(task, object(), detail, "https://fixture.hotjob.cn/t/pb/posDetail.html?postId=target", action, {}, "开发工程师",
                                        playwright=object())
         action.click.assert_not_called()
+
+    def test_hotjob_direct_editor_rejects_version_changes(self) -> None:
+        detail_url = "https://fixture.hotjob.cn/t/pb/posDetail.html?postId=target"
+        edit_url = "https://fixture.hotjob.cn/t/pb/resumeOperation.html?pid=target&resumeId="
+        for stage in ("import", "response", "fill", "save", "duplicate"):
+            with self.subTest(stage=stage):
+                detail, editor = Mock(url=detail_url), Mock(url=edit_url + "new")
+                detail.is_closed.return_value = editor.is_closed.return_value = False
+                editor.get_by_text.return_value.first.is_visible.return_value = False
+                editor.locator.return_value.count.return_value = 1
+                editor.locator.return_value.locator.return_value.count.return_value = 1
+                browser = types.SimpleNamespace(pages=[detail])
+                action, save = Mock(), Mock()
+                action.click.side_effect = lambda **_: browser.pages.append(editor)
+
+                def change(when):
+                    if stage == when:
+                        editor.url = edit_url + "old"
+                    if stage == "duplicate":
+                        editor.url = edit_url + "new&resumeId=old"
+                    return "old" if stage == "response" else ""
+
+                save.click.side_effect = lambda **_: change("save")
+                with patch("openhaven.generic_apply._hotjob_role_description", return_value="岗位职责"), \
+                     patch("openhaven.generic_apply.reviewed_resume_pdf"), \
+                     patch("openhaven.generic_apply._hotjob_resume_payload"), \
+                     patch("openhaven.generic_apply._import_hotjob_editor_resume", side_effect=lambda *_: change("import")), \
+                     patch("openhaven.generic_apply._button", return_value=save), \
+                     patch("openhaven.generic_apply.fill_known_fields", side_effect=lambda *_: change("fill")), \
+                     patch("openhaven.generic_apply._missing_required", return_value=[]):
+                    with self.assertRaisesRegex(ValueError, HOTJOB_DELIVERY_MISMATCH):
+                        _prepare_hotjob_resume(Mock(), browser, detail, detail_url, action, {}, "工程师", playwright=object())
+                self.assertEqual(save.click.called, stage == "save")
+
+    def test_hotjob_records_actual_role_and_skips_repeat(self) -> None:
+        url = "https://fixture.hotjob.cn/t/pb/posDetail.html?postId=target"
+        task = Mock(job=Job("rec1", "示例公司", "软件类", url, None, "", "", (), ()), role="软件类", opened_role="")
+        page = Mock(url=url)
+        page.is_closed.return_value = False
+        page.locator.return_value.count.return_value = 0
+        page.locator.return_value.filter.return_value.count.return_value = 0
+        with tempfile.TemporaryDirectory() as directory, \
+             patch("playwright.sync_api.sync_playwright") as start, \
+             patch("openhaven.generic_apply._active_page", return_value=page), \
+             patch("openhaven.generic_apply._form_role_selector", return_value=None), \
+             patch("openhaven.generic_apply._opened_role", return_value="后端工程师"), \
+             patch("openhaven.generic_apply._hotjob_success_visible", return_value=True) as success:
+            browser = start.return_value.__enter__.return_value.chromium.launch_persistent_context.return_value
+            browser.pages = []
+            browser.new_page.return_value = page
+            state = JsonStateStore(Path(directory) / "state.json")
+            self.assertEqual(run_generic(task, {}, state, directory)["status"], "submitted")
+            record, = state.list_applications()
+            self.assertEqual((record.application_id, record.role, record.requested_role),
+                             ("rec1:后端工程师", "后端工程师", "软件类"))
+            self.assertEqual(run_generic(task, {}, state, directory)["status"], "already_submitted")
+            success.assert_called_once()
+
+    def test_hotjob_ledger_failure_aborts_before_request(self) -> None:
+        check = _HotjobDeliveryCheck("https://fixture.hotjob.cn/posDetail.html?postId=target", "new", "full")
+        check.before_send = Mock(side_effect=ValueError("台账冲突"))
+        route = Mock()
+        route.request.method = "POST"
+        route.request.post_data_json = {"resumeId": "new", "postId": "target"}
+        check.check_request(route)
+        route.abort.assert_called_once_with()
+        route.fallback.assert_not_called()
+        self.assertTrue(check.rejected)
+        self.assertFalse(check.sent)
 
     def test_hotjob_classic_editor_must_match_resume_id_from_upload(self) -> None:
         detail_url = "https://fixture.hotjob.cn/t/pb/posDetail.html?postId=target"
@@ -125,6 +222,50 @@ class GenericApplyTests(unittest.TestCase):
         check.check_request(route)
         route.abort.assert_called_once_with()
 
+    def test_vague_titles_get_detail_checks_even_if_shortlist_is_empty(self) -> None:
+        titles = (["运营管理岗", "后端工程师", "后端工程师", "综合管理岗", "生产作业岗", "生产作业岗"]
+                  + ["技术储备岗"] * 32 + ["骨干储备岗"] * 5)
+        candidates = [{"title": title, "hotjob_id": str(i)} for i, title in enumerate(titles)]
+
+        def details(page, batch, **kwargs):
+            return [{**item, "context": item["hotjob_id"], "description": "岗位职责",
+                     "detail_url": "https://jobs.example/" + item["hotjob_id"]} for item in batch]
+
+        for choices in ([], [6, 7, 8, 9, 10]):
+            with self.subTest(choices=choices), patch("openhaven.generic_apply.read_role_details",
+                                                       side_effect=details) as read:
+                task = Mock(role="计算机科学与技术")
+                task.shortlist_roles.return_value = choices
+                task.rank_roles.return_value = {"index": 6, "reason": "数字化交付"}
+                selected, _ = _match_list_role(None, candidates, task, [], Mock())
+                self.assertEqual(selected["hotjob_id"], "12")
+                inspected = [item for call in read.call_args_list for item in call.args[1]]
+                self.assertEqual(inspected[:10], candidates[6:16])
+                self.assertCountEqual(inspected, candidates)
+                task.rank_roles.assert_called_once()
+                self.assertEqual(len(task.rank_roles.call_args.args[0]), len(candidates))
+
+    def test_exact_vague_title_still_requires_detail_match(self) -> None:
+        task = Mock(role="技术储备岗")
+        task.rank_roles.side_effect = NoSuitableRole("专业要求不符")
+        candidate = {"title": task.role, "context": "要求电气工程专业"}
+        with patch("openhaven.generic_apply.read_role_details", return_value=[
+            {**candidate, "description": candidate["context"], "detail_url": "https://jobs.example/1"}
+        ]), self.assertRaisesRegex(NoSuitableRole, "专业要求不符"):
+            _match_list_role(None, [candidate], task, [], Mock())
+        task.rank_roles.assert_called_once()
+
+    def test_missing_details_still_rank_but_unsafe_links_are_excluded(self) -> None:
+        task = Mock(role="计算机科学与技术")
+        task.rank_roles.return_value = {"index": 0, "reason": "相对匹配"}
+        candidates = [{"title": "财务专员", "context": "外站"}, {"title": "系统工程师", "context": "信息部"}]
+        with patch("openhaven.generic_apply.read_role_details", return_value=[
+            {**candidates[0], "unsafe_detail": True}, {**candidates[1], "detail_error": "详情未加载"},
+        ]):
+            item, _ = _match_list_role(None, candidates, task, [], Mock())
+        task.rank_roles.assert_called_once_with([candidates[1]])
+        self.assertEqual(item["title"], "系统工程师")
+
     def test_specific_and_broad_roles_are_matched_before_opening_form(self) -> None:
         class StopAfterClick(Exception):
             pass
@@ -175,8 +316,7 @@ class GenericApplyTests(unittest.TestCase):
             ("计算机科学与技术", [], ModelError, True, False),
             ("计算机科学与技术", [], ValueError, True, False),
             ("计算机科学与技术", [], NoSuitableRole, True, False),
-            ("计算机科学与技术", [], RoleMatchUncertain, True, False),
-            ("计算机科学与技术", [], RoleMatchUncertain, False, False),
+            ("计算机科学与技术", [], None, False, False),
             ("计算机科学与技术", ["软件研发工程师"], None, True, False),
             ("计算机软件类", ["软件研发工程师", "算法工程师"], None, True, True),
             ("软件研发工程师", [], None, True, False),
@@ -197,7 +337,7 @@ class GenericApplyTests(unittest.TestCase):
                     entry_clicked.append(True)
                     raise StopAfterClick
 
-                def pause(message):
+                def pause(message, **kwargs):
                     paused.append(message)
                     raise StopAfterClick
 
@@ -205,7 +345,7 @@ class GenericApplyTests(unittest.TestCase):
                     ranked.extend(candidates)
                     if rank_fails:
                         raise rank_fails("系统安全岗要求中级软考证书，现有资料只列出计算机二级")
-                    return {"index": 1, "title": "软件研发工程师", "reason": "方向相符"}
+                    return {"index": 0, "title": "软件研发工程师", "reason": "方向相符"}
 
                 def shortlist(titles):
                     shortlisted.extend(titles)
@@ -235,23 +375,21 @@ class GenericApplyTests(unittest.TestCase):
                     types.SimpleNamespace(click=open_entry) if verified else None
                 ), patch("openhaven.generic_apply.click_role_candidate",
                          side_effect=lambda *_: clicked.append(True) or verified):
-                    unsuitable = full_details and rank_fails in (NoSuitableRole, RoleMatchUncertain)
+                    unsuitable = rank_fails is NoSuitableRole
                     with self.assertRaises(NoSuitableRole if unsuitable else StopAfterClick) as outcome:
                         run_generic(task, {}, JsonStateStore(Path(folder) / "state.json"), Path(folder) / "browser")
                     if unsuitable:
                         self.assertIn("中级软考证书", str(outcome.exception))
                 self.assertEqual(clicked, [] if rank_fails else [True])
-                needs_details = not saved_candidates and requested != "软件研发工程师"
-                self.assertEqual(shortlisted, [candidate["title"], other["title"], alternative["title"]] if needs_details else [])
-                self.assertEqual(inspected, [alternative["title"], candidate["title"]] if needs_details else [])
-                self.assertEqual([item["title"] for item in ranked], inspected if full_details else [candidate["title"]])
-                self.assertTrue(all(item["context"].startswith("岗位职责：") for item in ranked))
-                expected = ("软件研发工程师", "负责智能体平台开发" if needs_details else "")
-                self.assertEqual(saved_roles, [] if rank_fails else [expected])
+                self.assertEqual(shortlisted, [])
+                self.assertEqual(inspected, [candidate["title"], other["title"], alternative["title"]])
+                self.assertEqual([item["title"] for item in ranked], inspected)
+                self.assertEqual(ranked[0]["context"], "岗位职责：负责智能体平台开发")
+                if not full_details:
+                    self.assertEqual(ranked[1]["context"], other["context"])
+                self.assertEqual(saved_roles, [] if rank_fails else [("软件研发工程师", "负责智能体平台开发")])
                 self.assertEqual(entry_clicked, [True] if verified else [])
                 self.assertEqual(len(paused), int(bool(rank_fails) and not unsuitable))
-                if not full_details:
-                    self.assertIn("部分候选岗位详情未读取", paused[0])
 
     def test_confirms_tupu_saved_draft_prompt(self) -> None:
         class Page:

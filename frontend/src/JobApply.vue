@@ -1,4 +1,5 @@
 <script setup>
+import { loginPrompts, resumeLabel } from './taskLabels.js'
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ArrowRight, Bell, Collection, DataAnalysis, House, List, Setting } from '@element-plus/icons-vue'
 import ResumePreview from './ResumePreview.vue'
@@ -16,6 +17,7 @@ const loadingError = ref('')
 const selectedJob = ref(null)
 const candidateInfo = ref({ name: '', email: '', phone: '' })
 const extraContact = ref({})
+const accountMode = ref('manual')
 const applying = ref(false)
 const taskActionBusy = ref(false)
 const taskActionError = ref('')
@@ -112,8 +114,12 @@ const stepLabels = {
   document_link: '等待登记表链接', download_document: '下载登记表',
   shortlist_roles: '初筛岗位名称', read_role_details: '读取岗位详情', rank_roles: '匹配具体岗位',
   submit: '提交并核对', user_action: '等待用户操作', continue: '继续投递',
-  recovery_check: '重启后核对', finished: '任务结束',
+  recovery_check: '核对投递结果', finished: '任务结束',
 }
+const currentStepLabel = computed(() => {
+  const { status, current_step: step, wait_title } = flowTask.value
+  return (status === 'waiting_user' && (wait_title || loginPrompts[step])) || stepLabels[step] || step
+})
 const eventLabels = {
   agent: '系统', model_request: '系统发送给模型',
   model_response: '模型回复', model_error: '系统错误',
@@ -123,7 +129,7 @@ function isUserEvent(event) {
   return event.kind === 'user_action' || (event.kind === 'user' && legacyUserActions.has(event.title))
 }
 function isPromptEvent(event) {
-  return !isUserEvent(event) && (event.kind === 'user' || ['等待用户操作', '服务重启后待核对'].includes(event.title))
+  return !isUserEvent(event) && (event.kind === 'user' || /^等待/.test(event.title) || ['服务重启后待核对', '核对投递结果'].includes(event.title))
 }
 function eventLabel(event) {
   return isUserEvent(event) ? '我' : eventLabels[event.kind] || '系统'
@@ -155,7 +161,7 @@ function setTask(value) {
   }
   if (selectedJob.value?.record_id === value.record_id) useSavedRoleDescription(value)
   if (['submitted', 'already_submitted', 'unsuitable'].includes(value.status) && previousStatus !== value.status) {
-    updateRoleOutcome(value.record_id, value.role, value.status, value.message)
+    updateRoleOutcome(value, value.status, value.message)
     loadJobs(true)
   }
   if (activeTask(value)) trackedTaskIds.add(value.task_id)
@@ -164,10 +170,12 @@ function setTask(value) {
   sessionStorage.removeItem('openhaven_application_task')
 }
 
-function updateRoleOutcome(recordId, role, status, reason = '') {
+function updateRoleOutcome({ record_id: recordId, role: requested, opened_role: opened }, status, reason = '') {
   const job = jobs.value.find((item) => item.record_id === recordId)
     || (selectedJob.value?.record_id === recordId ? selectedJob.value : null)
-  if (job && role) {
+  if (job && requested) {
+    const allRoles = job.roles.split(/[,，、;；\n]+/).map((item) => item.trim()).filter(Boolean)
+    const role = status !== 'unsuitable' && opened && (job.account_assistance || allRoles.includes(opened)) ? opened : requested
     job.applied_roles ||= []
     job.unsuitable_roles ||= {}
     if (status === 'unsuitable') {
@@ -177,9 +185,8 @@ function updateRoleOutcome(recordId, role, status, reason = '') {
       if (!job.applied_roles.includes(role)) job.applied_roles.push(role)
       delete job.unsuitable_roles[role]
     }
-    const allRoles = job.roles.split(/[,，、;；\n]+/).map((item) => item.trim()).filter(Boolean)
     if (job.applied_roles.length) {
-      job.application_status = allRoles.every((item) => job.applied_roles.includes(item)) ? 'submitted' : 'partial'
+      job.application_status = job.account_assistance || allRoles.every((item) => job.applied_roles.includes(item)) ? 'submitted' : 'partial'
     } else {
       job.application_status = allRoles.length && allRoles.every((item) => Object.hasOwn(job.unsuitable_roles, item))
         ? 'unsuitable' : 'not_submitted'
@@ -214,17 +221,21 @@ async function pollTask(taskId) {
 }
 
 async function taskAction(action) {
-  const taskId = task.value?.task_id
+  const currentTask = task.value
+  const taskId = currentTask?.task_id
   if (!taskId || taskActionBusy.value) return
-  if (action === 'resume' && task.value.current_step === 'recovery_check') {
-    eventStartIndexes.value = { ...eventStartIndexes.value, [taskId]: task.value.events?.length || 0 }
-  }
   taskActionBusy.value = true
   taskActionError.value = ''
   try {
-    const response = await fetch(`/api/applications/${taskId}/${action}`, { method: 'POST' })
+    const response = await fetch(`/api/applications/${taskId}/${action}`, {
+      method: 'POST',
+      headers: currentTask.recovery_id ? { 'X-Recovery-Id': currentTask.recovery_id } : {},
+    })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '操作失败')
+    if (action === 'resume' && currentTask.current_step === 'recovery_check') {
+      eventStartIndexes.value = { ...eventStartIndexes.value, [taskId]: currentTask.events?.length || 0 }
+    }
     setTask(data)
     clearTimeout(pollTimers.get(taskId))
     if (trackedTaskIds.has(taskId)) scheduleTaskPoll(taskId, 300)
@@ -267,11 +278,14 @@ async function confirmRecoveredApplication() {
     const response = await fetch('/api/applications/mark-submitted', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ record_id: currentTask.record_id, role: currentTask.role }),
+      body: JSON.stringify({
+        record_id: currentTask.record_id, role: currentTask.role,
+        task_id: currentTask.task_id, recovery_id: currentTask.recovery_id,
+      }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '状态保存失败')
-    updateRoleOutcome(data.record_id, data.role, 'submitted')
+    updateRoleOutcome(data, 'submitted')
     await pollTask(currentTask.task_id)
   } catch (error) {
     taskActionError.value = error.message || '状态保存失败'
@@ -315,6 +329,7 @@ async function loadJobs(preserveSelection = false) {
 
 function selectJob(job) {
   selectedJob.value = job
+  accountMode.value = 'manual'
   extraContact.value = {}
   result.value = null
   taskActionError.value = ''
@@ -336,16 +351,23 @@ function selectJob(job) {
     }).catch(() => {})
 }
 
+function roleDescription(value) {
+  const title = resumeTargetRole.value.trim()
+  const major = selectedJob.value?.major_requirement?.trim()
+  const fallback = major && roles.value.length === 1 && roles.value[0] === title ? '专业要求：' + major : ''
+  return fallback || value?.target_role_descriptions?.[title] || ''
+}
+
 function useSavedRoleDescription(value) {
-  const description = value?.target_role_descriptions?.[resumeTargetRole.value] || ''
-  if (description && resumeJd.value === resumeJdSource.value) {
+  const description = roleDescription(value)
+  if (resumeJd.value === resumeJdSource.value) {
     resumeJd.value = description
     resumeJdSource.value = description
   }
 }
 
 function changeResumeTargetRole() {
-  const description = (task.value || latestFlowTask.value)?.target_role_descriptions?.[resumeTargetRole.value] || ''
+  const description = roleDescription(task.value || latestFlowTask.value)
   resumeJd.value = description
   resumeJdSource.value = description
 }
@@ -453,11 +475,13 @@ async function submitApplication() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         record_id: selectedJob.value.record_id,
+        account_mode: selectedJob.value.account_assistance ? accountMode.value : 'manual',
         contact: extraContact.value,
       }),
     })
     const data = await response.json()
     if (!response.ok) throw new Error(data.error || '投递失败')
+    if (selectedJob.value?.record_id === recordId) accountMode.value = 'manual'
     if (data.task_id === previousTask?.task_id) {
       eventStartIndexes.value = { ...eventStartIndexes.value,
         [data.task_id]: previousTask.events?.length || 0 }
@@ -586,7 +610,7 @@ onUnmounted(() => {
             <section v-if="flowTask" class="task-conversation" aria-label="投递过程">
               <div class="task-conversation-heading">
                 <h3>投递过程</h3>
-                <span>当前步骤：{{ stepLabels[flowTask.current_step] || flowTask.current_step }}</span>
+                <span>当前步骤：{{ currentStepLabel }}</span>
               </div>
               <div class="task-conversation-list">
                 <article v-for="(event, index) in taskEvents" :key="index" class="task-event" :class="[event.kind, { 'user-action': isUserEvent(event), 'system-prompt': isPromptEvent(event) }]">
@@ -608,7 +632,8 @@ onUnmounted(() => {
                   <input v-model="documentUrl" type="url" required placeholder="粘贴登记表的 HTTPS 下载链接" aria-label="登记表下载链接" />
                   <el-button type="primary" native-type="submit" :loading="taskActionBusy">下载并填写</el-button>
                 </form>
-                <el-button v-if="task.status === 'waiting_user' && !['document_link', 'wechat_login'].includes(task.current_step)" type="primary" :loading="taskActionBusy" :disabled="taskActionBusy" @click="taskAction('resume')">{{ task.current_step === 'recovery_check' ? '已确认未投递，继续自动投递' : '我已完成，继续自动投递' }}</el-button>
+                <span v-if="task.status === 'waiting_user' && task.auto_resume" class="jobs-note" role="status">正在检测，完成后自动继续</span>
+                <el-button v-if="task.status === 'waiting_user' && !['document_link', 'wechat_login'].includes(task.current_step)" :type="task.auto_resume ? 'default' : 'primary'" :loading="taskActionBusy" :disabled="taskActionBusy" @click="taskAction('resume')">{{ resumeLabel(task.current_step) }}</el-button>
                 <el-button v-if="task.status === 'waiting_user' && task.current_step === 'recovery_check'" :disabled="taskActionBusy" @click="confirmRecoveredApplication">已提交，记录结果</el-button>
                 <el-button :disabled="taskActionBusy" @click="taskAction('cancel')">取消任务</el-button>
               </div>
@@ -620,7 +645,7 @@ onUnmounted(() => {
               <ol v-if="flowTask.application_flow.steps?.length"><li v-for="(step, index) in flowTask.application_flow.steps" :key="index">{{ step.text }}<small>原文依据：{{ step.evidence }}</small></li></ol>
               <p v-if="flowTask.application_flow.note" class="jobs-warning">{{ flowTask.application_flow.note }}</p>
             </section>
-            <p v-if="!selectedJob.can_apply" class="jobs-warning">该记录没有可用的 HTTPS 投递链接，请通过公告确认投递方式。</p>
+            <p v-if="!selectedJob.can_apply" class="jobs-warning">该记录没有可用的投递链接，请通过公告确认投递方式。</p>
             <p v-for="(reason, role) in selectedJob.unsuitable_roles" :key="role" class="jobs-warning">{{ role }}（不合适）{{ reason ? ` · ${reason}` : '' }}</p>
             <p v-if="selectedJob.applied_roles?.length" class="jobs-note">已投递岗位：{{ selectedJob.applied_roles.join('、') }}</p>
             <section class="application-flow-result" aria-label="简历优化">
@@ -631,7 +656,7 @@ onUnmounted(() => {
               <p v-if="!candidateInfo.resume_filename" class="jobs-warning">请先在<a href="/settings/">个人信息</a>中上传基本简历。</p>
               <form v-else class="resume-optimize-form" @submit.prevent="generateResume">
                 <label>目标岗位<input v-model="resumeTargetRole" maxlength="150" required @change="changeResumeTargetRole" /></label>
-                <label>岗位描述<textarea v-model="resumeJd" maxlength="50000" rows="5" required placeholder="请粘贴完整岗位描述，包括任职要求、专业要求等；已读取的具体岗位详情会自动带入。"></textarea></label>
+                <label>岗位描述<textarea v-model="resumeJd" maxlength="50000" rows="5" required placeholder="请填写招聘方公布的岗位要求。如果只列了专业，填写专业要求即可。"></textarea></label>
                 <el-button type="primary" native-type="submit" :loading="resumeOptimizing">生成优化简历</el-button>
               </form>
               <p v-if="resumeError" class="jobs-error" role="alert">{{ resumeError }}</p>
@@ -660,6 +685,19 @@ onUnmounted(() => {
               </details>
             </section>
             <form v-if="selectedJob.can_apply" :key="selectedJob.record_id" class="apply-form" @submit.prevent="submitApplication">
+              <label v-if="selectedJob.account_assistance && !taskBusy">辽宁交投账号
+                <select v-model="accountMode" :disabled="applying || taskBusy">
+                  <option value="manual">手动注册或登录</option>
+                  <option value="login">已有账号，辅助登录</option>
+                  <option value="register">首次注册并登录</option>
+                </select>
+              </label>
+              <p v-if="selectedJob.account_assistance" class="jobs-note">本次仅可报名一次。登录后将比较在线报名列表中的全部开放岗位，选择最匹配的一项投递。请核对网站里的个人简历，系统不会用本地 PDF 覆盖它。</p>
+              <p v-if="selectedJob.account_assistance && accountMode !== 'manual'" class="jobs-note">
+                {{ accountMode === 'register' ? '仅限未注册用户。系统会填写身份证号、姓名和手机号，请本人确认协议并设置密保。' : '系统会填写身份证号。' }}
+                请在招聘网站输入专用密码，最后填写验证码。填完后系统会自动提交。
+              </p>
+              <p v-if="/^http:\/\//i.test(selectedJob.application_url)" class="jobs-warning">该招聘网站使用 HTTP，登录信息和简历可能以明文传输。请核对投递地址后再开始。<br>{{ selectedJob.application_url }}</p>
               <p class="candidate-info-note">{{ missingInfo.length ? `请先在设置中填写${missingInfo.map((field) => labels[field] || field).join('、')}` : '投递时会自动使用设置中保存的用户信息。' }} <a href="/settings/">编辑用户信息 ↗</a></p>
               <label v-for="field in extraFields" :key="field">{{ labels[field] || field }}
                 <input v-model="extraContact[field]" type="text" required />

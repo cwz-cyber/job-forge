@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -25,6 +26,37 @@ JOB_FIELDS = (
     "工作地点",
 )
 MARKDOWN_LINK = re.compile(r"^\[[^]]*\]\((https?://.+)\)$")
+
+
+def application_entry(url: str | None) -> str | None:
+    if not url or re.search(r"[\s\\\x00-\x1f]", url):
+        return None
+    try:
+        parsed = urlparse(url)
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if (parsed.scheme not in {"http", "https"} or not host or parsed.port == 0
+                or parsed.username is not None or parsed.password is not None):
+            return None
+    except ValueError:
+        return None
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        if (not re.fullmatch(r"[\w.-]+\.[a-zA-Z]{2,}", host)
+                or host.endswith((".local", ".localhost", ".internal"))):
+            return None
+    else:
+        if not address.is_global or address.is_multicast:
+            return None
+    return url
+
+
+def same_http_origin(url: str, entry: str) -> bool:
+    if not application_entry(url) or not application_entry(entry):
+        return False
+    current, original = urlparse(url), urlparse(entry)
+    return (current.scheme == original.scheme == "http" and current.hostname == original.hostname
+            and (current.port or 80) == (original.port or 80))
 
 
 @dataclass(frozen=True, slots=True)

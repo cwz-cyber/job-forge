@@ -5,6 +5,8 @@ from collections import Counter
 from typing import Any
 from urllib.parse import urlparse
 
+from .resume_fields import resume_key
+
 
 FIELD_PATTERNS = (
     ("undergraduate_major_code", r"本科.*(?:专业代码|专业编码)"),
@@ -33,7 +35,13 @@ FIELD_PATTERNS = (
 
 INSPECT_FORM = r"""() => {
   const text = node => (node?.textContent || '').replace(/\s+/g, ' ').trim();
-  const labelFor = el => [...document.querySelectorAll('label[for]')].find(label => label.htmlFor === el.id);
+  const labelText = node => {
+    if (!node) return '';
+    const copy = node.cloneNode(true);
+    copy.querySelectorAll('input,textarea,select,button').forEach(el => el.remove());
+    return text(copy);
+  };
+  const labelFor = el => el.id && [...document.querySelectorAll('label[for]')].find(label => label.htmlFor === el.id);
   const group = el => el.closest('.field, .el-form-item, .ant-form-item, .form-item, .form-group, fieldset, [role="group"], [role="radiogroup"], .question');
   const nearbyLabel = el => {
     let fallback = '';
@@ -57,29 +65,49 @@ INSPECT_FORM = r"""() => {
   };
   const label = el => {
     const row = el.closest('tr');
-    const rowTitle = row?.querySelector('.rowtitlediv, .itemTitleSpan, th, td:first-child');
+    const cell = el.closest('td,th');
+    const previous = cell?.previousElementSibling;
+    if (!['radio','checkbox'].includes(el.type) && labelText(labelFor(el))) return labelText(labelFor(el));
+    const heading = cell?.closest('table')?.querySelector('thead tr:last-child')?.cells[cell.cellIndex];
+    if (text(heading)) return text(heading);
+    if (previous && !previous.matches('td[field]') && !previous.querySelector('input,select,textarea') && text(previous)) return text(previous);
+    const rowTitle = row?.querySelector('.rowtitlediv, .itemTitleSpan');
     if (text(rowTitle)) return text(rowTitle);
     const container = group(el);
     const title = container?.querySelector('.topichtml, .field-label, .el-form-item__label, .ant-form-item-label, legend, .question-title')
       || [...(container?.querySelectorAll('label') || [])].find(item => !item.querySelector('input, textarea, select'));
     if (el.type === 'radio') return text(title) || nearbyLabel(el) || '';
     const ownLabel = labelFor(el) || el.closest('label');
-    if (text(ownLabel)) return text(ownLabel);
+    if (labelText(ownLabel)) return labelText(ownLabel);
     return text(title) || nearbyLabel(el) || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('name') || '';
   };
   return [...document.querySelectorAll('input, textarea, select')].map((el, index) => {
     const radio = el.type === 'radio';
     const option = radio && (labelFor(el) || el.closest('label, .ant-radio-wrapper, .el-radio, .ui-radio, [class*="radio-wrapper"]'));
     const rect = el.getBoundingClientRect();
+    const title = label(el);
+    const container = group(el);
+    const required = el.required || el.getAttribute('aria-required') === 'true' ||
+      /[*＊]|必填/.test(title) || el.classList.contains('required') ||
+      /required\s*:\s*true/i.test(el.getAttribute('data-options') || '') ||
+      !!container?.matches('.is-required,.required,[aria-required=true]') ||
+      !!container?.querySelector('.ant-form-item-required');
+    const placeholder = el.tagName === 'SELECT' && /^(?:请选择|--)/.test(text(el.selectedOptions[0]));
     return {
       id: el.id, name: el.name, index, tag: el.tagName.toLowerCase(), type: (el.type || '').toLowerCase(),
-      label: label(el), option: text(option) || text(el.nextElementSibling) || text(el.parentElement?.nextElementSibling),
-      value: el.value, checked: !!el.checked,
+      label: title, option: text(option) || (radio && el.nextSibling?.nodeType === 3 && text(el.nextSibling)) || text(el.nextElementSibling) || text(el.parentElement?.nextElementSibling),
+      value: el.type === 'password' || placeholder ? '' : el.value, checked: !!el.checked,
+      required, invalid: !el.validity.valid || el.getAttribute('aria-invalid') === 'true' ||
+        el.matches('.validatebox-invalid,.textbox-invalid') || !!el.closest('.textbox-invalid'),
+      maxLength: el.maxLength, placeholder,
+      foreign: !!el.form?.getAttribute('action') && new URL(el.form.action,document.baseURI).origin !== self.origin,
+      section: text(el.closest('fieldset')?.querySelector('legend')) || text(el.closest('.panel')?.querySelector('.panel-title')) ||
+        text(el.closest('section')?.querySelector('h2,h3,h4')) || text(el.closest('table')?.querySelector('caption')),
       readonly: !!el.readOnly, disabled: !!el.disabled,
       dataRole: el.getAttribute('data-role') || '', className: el.className || '',
       inSelect: !!el.closest('[role="combobox"], .ant-select, .el-select, [class*="select-box"], [class*="selectBox"]'),
       x: rect.x, y: rect.y,
-      visible: !!(el.getClientRects().length),
+      visible: !!el.getClientRects().length && getComputedStyle(el).visibility !== 'hidden',
       options: el.tagName === 'SELECT' ? [...el.options].map(item => text(item)) : [],
     };
   });
@@ -132,7 +160,7 @@ def _locator(page: Any, item: dict[str, Any]) -> Any | None:
 
 
 def _choice(value: str, key: str) -> str:
-    if key == "highest_education":
+    if key in {"highest_education", "education_level"}:
         return {"硕士": "硕士研究生", "博士": "博士研究生"}.get(value, value)
     return value
 
@@ -254,17 +282,33 @@ def _fill_city_picker(page: Any, field: Any, value: str) -> bool:
         return False
 
 
-def fill_known_fields(page: Any, contact: dict[str, Any]) -> list[str]:
+def fill_known_fields(page: Any, contact: dict[str, Any], resume: dict | None = None) -> list[str]:
     """Fill only uniquely labelled, editable controls; leave uncertain fields to the user."""
     items = page.evaluate(INSPECT_FORM)
     tupu_form = (urlparse(getattr(page, "url", "")).hostname == "careersite.tupu360.com"
                  and "/resume/applicationView" in urlparse(getattr(page, "url", "")).path)
     candidates = []
     for item in items:
-        key = _field_key(str(item.get("label") or ""))
-        value = str(contact.get(key) or "").strip() if key else ""
-        if key and value and not item.get("disabled") and item.get("type") not in {"hidden", "file", "checkbox"}:
-            candidates.append((item, key, _choice(value, key)))
+        label = str(item.get("label") or "")
+        if (item.get("foreign") or item.get("disabled") or item.get("type") in
+                {"hidden", "file", "checkbox", "password", "button", "reset", "submit"}):
+            continue
+        if resume is not None and (not item.get("visible") or
+                re.search(r"家庭成员|家庭主要成员|社会关系|亲属|证明人|联系人|推荐人|承诺|回避|调剂|授权|同意",
+                          label + (item.get("section") or ""))):
+            continue
+        extra = resume_key(label) if resume is not None else None
+        key = extra or _field_key(label)
+        value = str((resume if extra else contact).get(key) or "").strip() if key else ""
+        if not value or (item.get("maxLength") is not None and 0 <= item["maxLength"] < len(value)):
+            continue
+        if item.get("type") == "number" and not re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+            continue
+        if item.get("type") == "date" and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value):
+            continue
+        if item.get("type") == "month" and not re.fullmatch(r"\d{4}-\d{2}", value):
+            continue
+        candidates.append((item, key, value if value in item.get("options", []) else _choice(value, key)))
 
     if tupu_form:
         candidates = [(item, key, value) for item, key, value in candidates
@@ -317,6 +361,11 @@ def fill_known_fields(page: Any, contact: dict[str, Any]) -> list[str]:
         field = _locator(page, item)
         if field is None:
             continue
+        if resume is not None and (field.input_value() or "").strip() and not item.get("placeholder"):
+            continue
+        if resume is not None and ("combo-text" in item.get("className", "") or
+                                   "textbox-text" in item.get("className", "")):
+            continue
         if item.get("readonly"):
             if key == "birth_month" and (item.get("dataRole") == "datebox" or "datebox" in item.get("className", "")):
                 if _fill_month_picker(page, field, value):
@@ -328,10 +377,7 @@ def fill_known_fields(page: Any, contact: dict[str, Any]) -> list[str]:
             if value in item.get("options", []):
                 field.select_option(label=value)
                 filled.append(key)
-        elif (key == "birth_month" and kind in {"date", "datetime-local"}
-              and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", value)):
-            continue
-        elif kind not in {"radio", "submit", "button", "reset"}:
+        elif kind in {"text", "textarea", "tel", "email", "date", "month", "number", "url"}:
             field.fill(value)
             filled.append(key)
     if tupu_form and "gender" not in filled and contact.get("gender") in {"男", "女"}:

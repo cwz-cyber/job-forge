@@ -78,7 +78,7 @@ def parse_resume_photo(value: str) -> tuple[bytes, int, int]:
 
 def optimize_resume(profile: dict[str, str], role: str, jd_text: str,
                     llm: LLMClient, *, task_id: str = "",
-                    rebuild_context: dict[str, Any] | None = None) -> dict[str, Any]:
+                    requirements: tuple[str, ...] = (), rebuild_context: dict[str, Any] | None = None) -> dict[str, Any]:
     resume_text = profile.get("resume_text", "").strip()
     role = role.strip()
     jd_text = jd_text.strip()
@@ -95,7 +95,8 @@ def optimize_resume(profile: dict[str, str], role: str, jd_text: str,
     for attempt in range(2):
         try:
             answer = llm.complete_json(
-                build_resume_optimization_prompt(resume_text, role, jd_text, error, rebuild_context=rebuild_context),
+                build_resume_optimization_prompt(resume_text, role, jd_text, error, requirements=requirements,
+                                                 rebuild_context=rebuild_context),
                 trace_metadata=trace_metadata,
                 trace_name="rebuild-resume" if rebuilding else "optimize-resume",
             )

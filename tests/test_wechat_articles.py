@@ -11,26 +11,27 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from openhaven.storage import JsonStateStore  # noqa: E402
 from openhaven.llm import ModelError, ScriptedLLM  # noqa: E402
 from openhaven.wechat_articles import (  # noqa: E402
-    ArticleReadTaskManager, application_page_url, article_url, parse_application_flow,
+    ArticleCancelled, ArticleReadTaskManager, application_page_url, article_url, parse_application_flow,
     read_article, recognize_image_text, web_fetch_application_page, web_fetch_article,
 )
 
 
 class WechatArticleTests(unittest.TestCase):
-    def test_wechat_navigation_timeout_waits_for_verification(self) -> None:
+    def _timeout_reader(self):
         from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
         article = MagicMock()
         article.count.return_value = 1
-        article.is_visible.return_value = True
+        article.is_visible.return_value = False
         article.inner_text.return_value = "招聘公告正文"
         article.locator.return_value.evaluate_all.return_value = []
-        title = MagicMock()
-        title.count.return_value = 0
         page = MagicMock()
         page.url = "https://mp.weixin.qq.com/s/example"
         page.goto.side_effect = PlaywrightTimeoutError("页面加载超时")
-        page.locator.side_effect = lambda selector: article if selector == "#js_content" else title
+        nodes = {"#js_content": article, "body": MagicMock(), "#activity-name": MagicMock()}
+        nodes["body"].inner_text.return_value = ""
+        nodes["#activity-name"].count.return_value = 0
+        page.locator.side_effect = nodes.__getitem__
         page.title.return_value = "招聘公告"
         browser = MagicMock()
         browser.pages = [page]
@@ -39,22 +40,77 @@ class WechatArticleTests(unittest.TestCase):
         playwright.chromium.launch_persistent_context.return_value = browser
         context = MagicMock()
         context.__enter__.return_value = playwright
-        messages = []
-        task = type("Task", (), {
-            "url": page.url,
-            "check_cancelled": lambda self: None,
-            "pause": lambda self, message: messages.append(message),
-        })()
-        with tempfile.TemporaryDirectory() as directory, \
-                patch("playwright.sync_api.sync_playwright", return_value=context):
-            result = read_article(task, Path(directory) / "browser")
+        task = MagicMock(url=page.url)
+        def show_article(message, **kwargs):
+            article.is_visible.return_value = True
+
+        task.pause.side_effect = show_article
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch("playwright.sync_api.sync_playwright", return_value=context))
+        return task, page, article, Path(directory) / "browser"
+
+    def test_wechat_navigation_retries_after_timeout(self) -> None:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        task, page, article, profile = self._timeout_reader()
+        page.goto.side_effect = [PlaywrightTimeoutError("超时"), None]
+        article.is_visible.side_effect = [False, False, True]
+        result = read_article(task, profile)
         self.assertEqual(result["content"], "招聘公告正文")
-        self.assertEqual(len(messages), 1)
-        self.assertIn("完成验证", messages[0])
+        self.assertEqual(page.goto.call_count, 2)
+        self.assertEqual(page.wait_for_timeout.call_count, 10)
+        self.assertIn("1/2", task.update.call_args.args[1])
+        task.pause.assert_not_called()
+
+    def test_wechat_late_content_skips_reload(self) -> None:
+        task, page, article, profile = self._timeout_reader()
+        article.is_visible.side_effect = [False, True, True]
+        self.assertEqual(read_article(task, profile)["content"], "招聘公告正文")
+        page.goto.assert_called_once()
+        task.pause.assert_not_called()
+
+    def test_wechat_navigation_pauses_after_retries(self) -> None:
+        task, page, _, profile = self._timeout_reader()
+        self.assertEqual(read_article(task, profile)["content"], "招聘公告正文")
+        self.assertEqual(page.goto.call_count, 3)
+        self.assertEqual(task.update.call_count, 2)
+        task.pause.assert_called_once()
+        self.assertIn("多次加载超时", task.pause.call_args.args[0])
+
+    def test_wechat_timeout_on_verification_does_not_reload(self) -> None:
+        task, page, _, profile = self._timeout_reader()
+        page.locator("body").inner_text.return_value = "环境异常，请完成验证"
+        read_article(task, profile)
+        task.pause.assert_called_once()
+        self.assertIn("扫码或页面验证", task.pause.call_args.args[0])
+        page.goto.assert_called_once()
+        page.wait_for_timeout.assert_not_called()
+
+    def test_wechat_can_cancel_during_retry_delay(self) -> None:
+        task, page, _, profile = self._timeout_reader()
+
+        def cancel(ms):
+            task.check_cancelled.side_effect = ArticleCancelled
+
+        page.wait_for_timeout.side_effect = cancel
+        with self.assertRaises(ArticleCancelled):
+            read_article(task, profile)
+        page.goto.assert_called_once()
+        task.pause.assert_not_called()
+
+    def test_application_page_timeout_does_not_retry(self) -> None:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
+
+        task, page, _, profile = self._timeout_reader()
+        task.url = "https://jobs.example/apply"
+        with self.assertRaises(PlaywrightTimeoutError):
+            read_article(task, profile)
+        page.goto.assert_called_once()
+        task.pause.assert_not_called()
 
     def test_visible_application_reader_waits_for_login(self) -> None:
         body = MagicMock()
-        body.inner_text.side_effect = ["请扫码登录", "招聘岗位：工程师。请填写报名表。"]
+        body.inner_text.side_effect = ["请扫码登录", "请扫码登录", "招聘岗位：工程师。请填写报名表。", "招聘岗位：工程师。请填写报名表。"]
         links = MagicMock()
         links.evaluate_all.return_value = []
         images = MagicMock()
@@ -77,13 +133,14 @@ class WechatArticleTests(unittest.TestCase):
         task = type("Task", (), {
             "url": page.url,
             "check_cancelled": lambda self: None,
-            "pause": lambda self, message: messages.append(message),
+            "pause": lambda self, message, resume_when: messages.append((message, resume_when(), resume_when())),
         })()
         with tempfile.TemporaryDirectory() as directory, \
                 patch("playwright.sync_api.sync_playwright", return_value=context):
             result = read_article(task, Path(directory) / "browser")
         self.assertEqual(len(messages), 1)
-        self.assertIn("登录或验证", messages[0])
+        self.assertIn("登录或验证", messages[0][0])
+        self.assertEqual(messages[0][1:], (False, True))
         self.assertIn("填写报名表", result["content"])
 
     def test_webfetch_extracts_article_and_detects_verification_redirect(self) -> None:
